@@ -1,0 +1,7 @@
+{
+  "name": "chaos-guardian",
+  "version": "0.0.1",
+  "description": "See how much CPU and memory each Claude Code session takes, and keep the computer under 90% across all of them: stalled processes left by ended sessions are closed for you.",
+  "author": { "name": "SkillEra IO, LLC", "url": "https://skillera.io" },
+  "license": "MIT"
+}
