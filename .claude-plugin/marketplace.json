@@ -1,6 +1,7 @@
 {
   "name": "chaos-guardian-mod",
   "owner": { "name": "SkillEra IO, LLC", "url": "https://skillera.io" },
+  "metadata": { "description": "chaos-guardian, a Claude Code mod by SkillEra: per-session CPU and memory, overload warnings, and cleanup of leftover processes." },
   "plugins": [
     {
       "name": "chaos-guardian",
