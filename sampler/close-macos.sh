@@ -18,7 +18,8 @@ while IFS= read -r line; do
 $line" ;;
   esac
 done
-start_of() { ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/  */ /g'; }
+# macOS 26 pads lstart with trailing spaces: trim both ends, or a live process reads as gone (mac-check 11-28).
+start_of() { ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//; s/  */ /g'; }
 name_of() { ps -o comm= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//; s#.*/##; s/  */ /g'; }
 S=$(ps -A -o pid=,ppid=,lstart= | sed 's/^ *//; s/  */ /g'
     ps -A -o pid=,args= | awk '{ n=$2; sub(/.*\//,"",n); if (n=="claude" || ((n=="node" || n=="bun") && $0 ~ /claude-code|@anthropic-ai\/claude/)) print "C " $1 }')

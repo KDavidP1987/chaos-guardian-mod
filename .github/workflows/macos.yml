@@ -1,0 +1,28 @@
+name: macos
+# The macOS sampler and closer on a real Mac: sampler output, parsing with the mod's own code, finding the
+# session root, and every closer rule on disposable processes. A copy of /bin/sh named "claude" stands in for a
+# Claude Code session. Windows is checked on a developer PC; the TypeScript tests run on both.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate and test the mod
+        run: |
+          npx -y @anthropic-ai/claude-code@latest plugin validate .
+          npx -y @anthropic-ai/claude-code@latest plugin test .
+      - name: Sampler, parse, root discovery and closer under a stand-in claude process
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp /bin/sh "$RUNNER_TEMP/bin/claude"
+          sw_vers
+          "$RUNNER_TEMP/bin/claude" -c 'export CLAUDE_PID=$$; /bin/sh "$1/.github/mac-check/inner.sh" "$1"' claude "$GITHUB_WORKSPACE"

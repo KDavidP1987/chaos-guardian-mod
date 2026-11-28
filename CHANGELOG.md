@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-11-28)
 
 First version.
 
@@ -12,3 +12,6 @@ First version.
   moment of closing; reports idle, heavy processes under live sessions, closed with `/guardian close <id>`;
   journals every close.
 - Windows and macOS. Disk I/O on Windows as an option. GPU and network are planned for a later version.
+- Checked on a real Mac by CI on every push (`.github/workflows/macos.yml`): the sampler, the parser, finding the
+  session, and every closer rule on disposable processes. That check found and fixed a macOS 26 padding in `ps`
+  start times that made the closer treat every live process as gone.
