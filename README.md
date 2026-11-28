@@ -1,5 +1,5 @@
-![chaos-guardian: see what each Claude Code session costs your computer, and clean up what they leave behind](assets/banner-light.svg#gh-light-mode-only)
-![chaos-guardian: see what each Claude Code session costs your computer, and clean up what they leave behind](assets/banner-dark.svg#gh-dark-mode-only)
+![chaos-guardian: see what each Claude Code session costs your computer, and clean up what they leave behind](assets/banner-light.png#gh-light-mode-only)
+![chaos-guardian: see what each Claude Code session costs your computer, and clean up what they leave behind](assets/banner-dark.png#gh-dark-mode-only)
 
 **Run several Claude Code sessions at once and see what each one costs your computer. chaos-guardian shows
 every session's share of CPU and memory, warns you when the machine stays overloaded, and can clean up the
@@ -10,7 +10,7 @@ processes that sessions leave behind.**
 [![license MIT](https://img.shields.io/badge/license-MIT-2E7D6B)](LICENSE)
 [![by SkillEra](https://img.shields.io/badge/by-SkillEra-22262B)](https://skillera.io)
 
-![A Claude Code session with chaos-guardian: /load lists four open sessions with their CPU, memory and process counts; above the prompt, this session's row, an amber warning that the computer's memory has stayed at 90% or more, and an amber notice of two idle processes holding 1.1 GB](assets/preview.svg)
+![A Claude Code session with chaos-guardian: /load lists four open sessions with their CPU, memory and process counts; above the prompt, this session's row, an amber warning that the computer's memory has stayed at 90% or more, and an amber notice of two idle processes holding 1.1 GB](assets/preview.png)
 
 ## Why you'll want it
 
