@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:space="preserve" width="1200" height="600" viewBox="0 0 1200 600" role="img" aria-labelledby="t d">
+  <title id="t">chaos-guardian in a Claude Code terminal</title>
+  <desc id="d">The /load command lists four open sessions with their CPU, memory and process counts and the computer's totals. Above the prompt, chaos-guardian's row shows this session's CPU and memory share with averages, an amber warning that the computer's memory has stayed at 90 percent or more, and an amber notice of two idle processes holding 1.1 GB.</desc>
+  <rect x="0.5" y="0.5" width="1199" height="599" rx="14" fill="#1A1D21" stroke="#3A3F46"/>
+  <rect x="1" y="1" width="1198" height="42" rx="13" fill="#262A30"/>
+  <rect x="1" y="30" width="1198" height="14" fill="#262A30"/>
+  <circle cx="30" cy="22" r="6.5" fill="#5A5F66"/><circle cx="52" cy="22" r="6.5" fill="#5A5F66"/><circle cx="74" cy="22" r="6.5" fill="#5A5F66"/>
+  <text x="600" y="27" text-anchor="middle" font-family="ui-sans-serif, system-ui, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#9AA0A6">claude · billing-service</text>
+  <g font-family="ui-monospace, 'Cascadia Mono', Consolas, Menlo, monospace" font-size="16" fill="#E6E3DC" style="white-space:pre">
+    <text x="40" y="88"><tspan fill="#8A9096">&gt;</tspan> /load</text>
+    <g fill="#D6D2CA">
+      <text x="40" y="128">Computer: CPU 41% · memory 58.1 GB of 63.7 GB (91%) · read 2m ago · sampler 1.4 s per run, every 5m</text>
+      <text x="40" y="154" fill="#8A9096">Sessions (memory is resident; shared pages count in each process, so shares need not add up):</text>
+      <text y="184"><tspan x="78">refactor-auth</tspan><tspan x="370">CPU</tspan><tspan x="460" text-anchor="end">18%</tspan><tspan x="490">mem</tspan><tspan x="610" text-anchor="end">9.8 GB</tspan><tspan x="670" text-anchor="end">15%</tspan><tspan x="720" text-anchor="end">31</tspan><tspan x="730">processes</tspan></text>
+      <text y="210"><tspan x="78">test-suite</tspan><tspan x="370">CPU</tspan><tspan x="460" text-anchor="end">9.4%</tspan><tspan x="490">mem</tspan><tspan x="610" text-anchor="end">6.2 GB</tspan><tspan x="670" text-anchor="end">9.7%</tspan><tspan x="720" text-anchor="end">18</tspan><tspan x="730">processes</tspan></text>
+      <text y="236"><tspan x="56" fill="#3FA58C">▸</tspan><tspan x="78">billing-service</tspan><tspan x="370">CPU</tspan><tspan x="460" text-anchor="end">3.2%</tspan><tspan x="490">mem</tspan><tspan x="610" text-anchor="end">1.4 GB</tspan><tspan x="670" text-anchor="end">2.2%</tspan><tspan x="720" text-anchor="end">21</tspan><tspan x="730">processes</tspan></text>
+      <text y="262"><tspan x="78">docs-update</tspan><tspan x="370">CPU</tspan><tspan x="460" text-anchor="end">0.4%</tspan><tspan x="490">mem</tspan><tspan x="610" text-anchor="end">614 MB</tspan><tspan x="670" text-anchor="end">0.9%</tspan><tspan x="720" text-anchor="end">7</tspan><tspan x="730">processes</tspan></text>
+      <text x="40" y="288" fill="#E8A13F">⚠ memory at 90% or more since 12m ago</text>
+    </g>
+  </g>
+  <line x1="40" y1="452" x2="1160" y2="452" stroke="#3A3F46"/>
+  <g font-family="ui-monospace, 'Cascadia Mono', Consolas, Menlo, monospace" font-size="16" style="white-space:pre">
+    <text x="40" y="482" fill="#8A9096">⚙ this session: CPU 3.2% (avg 2.1%) · mem 1.4 GB 2.2% (avg 1.9%) · computer CPU 41% · mem 91%</text>
+    <text x="40" y="508" fill="#E8A13F">⚠ computer memory at 90%+ for 12m · heaviest others: refactor-auth 18%, test-suite 9.4% · /load</text>
+    <text x="40" y="534" fill="#E8A13F">⚠ 2 idle processes holding 1.1 GB · /guardian</text>
+  </g>
+  <rect x="40" y="552" width="1120" height="34" rx="6" fill="none" stroke="#5A5F66"/>
+  <text x="56" y="575" font-family="ui-monospace, 'Cascadia Mono', Consolas, Menlo, monospace" font-size="16" fill="#8A9096">&gt; <tspan fill="#E6E3DC">▌</tspan></text>
+</svg>

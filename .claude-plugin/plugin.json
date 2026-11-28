@@ -1,7 +1,76 @@
 {
   "name": "chaos-guardian",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "See how much CPU and memory each Claude Code session takes, and keep the computer under 90% across all of them: stalled processes left by ended sessions are closed for you.",
   "author": { "name": "SkillEra IO, LLC", "url": "https://skillera.io" },
-  "license": "MIT"
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "intervalMinutes": {
+      "type": "number",
+      "title": "Check every (minutes)",
+      "description": "How often the computer is measured, 2 to 15 minutes. One session measures for all of them.",
+      "default": 5
+    },
+    "showIO": {
+      "type": "boolean",
+      "title": "Show disk I/O",
+      "description": "Add this session's disk reads and writes per second to the row (Windows only).",
+      "default": false
+    },
+    "showOtherSessions": {
+      "type": "boolean",
+      "title": "Show other sessions",
+      "description": "List your other open sessions' CPU and memory under this session's row.",
+      "default": false
+    },
+    "guardian": {
+      "type": "boolean",
+      "title": "Guardian",
+      "description": "Close processes left behind by Claude sessions that have ended, flag idle heavy processes in live sessions, and warn when the computer stays over the threshold.",
+      "default": false
+    },
+    "tellClaude": {
+      "type": "boolean",
+      "title": "Tell Claude about idle processes",
+      "description": "With the guardian on, give the session's Claude a short note when processes it started sit idle holding memory.",
+      "default": true
+    },
+    "orphanGraceMinutes": {
+      "type": "number",
+      "title": "Orphan grace (minutes)",
+      "description": "How long a process left by an ended session must stay before the guardian closes it.",
+      "default": 10
+    },
+    "idleMinutes": {
+      "type": "number",
+      "title": "Idle after (minutes)",
+      "description": "A process in a live session with no CPU (and on Windows no disk activity) for this long is flagged.",
+      "default": 30
+    },
+    "idleMemoryMB": {
+      "type": "number",
+      "title": "Idle flag memory (MB)",
+      "description": "Only idle processes holding at least this much memory are flagged.",
+      "default": 300
+    },
+    "threshold": {
+      "type": "number",
+      "title": "Load threshold (%)",
+      "description": "Warn when computer CPU or memory stays at or above this share.",
+      "default": 90
+    },
+    "sustainedMinutes": {
+      "type": "number",
+      "title": "Sustained for (minutes)",
+      "description": "How long the load must stay over the threshold before the warning (brief peaks are fine).",
+      "default": 10
+    },
+    "protectedNames": {
+      "type": "string",
+      "title": "Never close",
+      "description": "Comma-separated program names the guardian never closes, even when a session left them behind.",
+      "default": "code,cursor,explorer,chrome,msedge,firefox,safari,finder,terminal,windowsterminal,wt,iterm2,docker,dockerd,ollama"
+    }
+  }
 }

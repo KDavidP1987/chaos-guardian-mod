@@ -1,0 +1,362 @@
+import { expect, test } from 'claude-code/testing'
+
+import {
+  addToAverage, asSlot, asSnapshot, averageCpu, bandText, decideLease, fileTimeToMs, findIdle, findOrphans, findRoot,
+  isRateGap, keyOf, loadOf, nextSnapshot, parseCpuTime, parseMac, parseProtected, parseWindows, shortId, sustained,
+  treeOf, windowsCpu,
+} from '../hooks/core'
+import type { GuardianConfig, Raw } from '../hooks/core'
+import type { Proc, Slot, Snapshot } from '../types'
+
+/** The kit's expect has no toBeCloseTo. */
+const near = (actual: number | null | undefined, want: number) => expect(actual != null && Math.abs(actual - want) < 1e-6).toBe(true)
+
+const MIN = 60_000
+const T0 = 1_800_000_000_000
+const IV = 5 * MIN
+// FILETIME ticks for an epoch ms.
+const ft = (ms: number) => String((ms + 11_644_473_600_000) * 10_000)
+
+type Row = [number, number, string, string, string, number, number, number, number, string | null]
+const row = (pid: number, ppid: number, name: string, createdMs: number, cpuSec = 0, ws = 100 * 1024 ** 2, cmd: string | null = null, io = 0): Row =>
+  [pid, ppid, name, ft(createdMs), String(cpuSec * 1e7), ws, ws, io, 0, cmd]
+
+const winSample = (rows: Row[], self = 900, extra: Record<string, unknown> = {}) =>
+  JSON.stringify({ v: 1, os: 'windows', self, cores: 4, memTotal: 16 * 1024 ** 3, memFree: 8 * 1024 ** 3, cpuIdle: '1000', cpuStamp: '2000', procs: rows, ...extra })
+
+const CLAUDE_CMD = '"C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe" --resume secret-token-here'
+
+/** Session A: claude 100 → cmd 200 → node 300 (an MCP server) and node 310 (a dev server, started later). */
+const baseRows = (cpu = { n300: 10, n310: 20 }): Row[] => [
+  row(4, 0, 'System', T0 - 9_000_000),
+  row(100, 50, 'claude.exe', T0, 50, 500 * 1024 ** 2, CLAUDE_CMD),
+  row(200, 100, 'cmd.exe', T0 + 1_000, 0, 5 * 1024 ** 2),
+  row(300, 100, 'node.exe', T0 + 5_000, cpu.n300, 400 * 1024 ** 2, 'node mcp-server.js'),
+  row(310, 200, 'node.exe', T0 + 10 * MIN, cpu.n310, 600 * 1024 ** 2, 'node vite'),
+  row(900, 100, 'powershell.exe', T0 + 20 * MIN, 1, 80 * 1024 ** 2),
+]
+
+const cfg: GuardianConfig = {
+  orphanGraceMs: 10 * MIN, idleMs: 30 * MIN, idleMemBytes: 300 * 1024 ** 2, threshold: 90, sustainedMs: 10 * MIN,
+  protectedNames: parseProtected('code, chrome.exe ,Docker'),
+}
+
+const slot = (over: Partial<Slot>): Slot => ({
+  v: 1, sessionId: 'sess-a', name: 'proj', cwd: '/w/proj', rootPid: 100, rootCreated: ft(T0), startedAt: T0,
+  heartbeatAt: T0, tree: [], load: null, ...over,
+})
+
+test('Windows parse: command lines are dropped, Claude processes are recognised', () => {
+  const raw = parseWindows(winSample(baseRows()))
+  expect(raw.procs.length).toBe(6)
+  expect(raw.claude.has(100)).toBe(true)
+  expect(raw.claude.has(300)).toBe(false)
+  expect(JSON.stringify(raw.procs).includes('secret-token-here')).toBe(false)
+  expect(JSON.stringify(raw.procs).includes('mcp-server')).toBe(false)
+  expect(raw.procs[1]!.createdMs).toBe(T0)
+  expect(raw.memUsed).toBe(8 * 1024 ** 3)
+  expect(fileTimeToMs(ft(T0))).toBe(T0)
+})
+
+test('Windows parse: node is Claude only when its command line says claude-code', () => {
+  const raw = parseWindows(winSample([row(7, 1, 'node.exe', T0, 0, 1, 'C:\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js'), row(8, 1, 'node.exe', T0, 0, 1, 'node server.js')]))
+  expect(raw.claude.has(7)).toBe(true)
+  expect(raw.claude.has(8)).toBe(false)
+})
+
+test('Windows parse: automated browsers are marked; malformed samples throw', () => {
+  const raw = parseWindows(winSample([row(5, 1, 'chrome.exe', T0, 0, 1, 'automated')]))
+  expect(raw.procs[0]!.automated).toBe(true)
+  expect(() => parseWindows('not json')).toThrow()
+  expect(() => parseWindows(JSON.stringify({ v: 2, os: 'windows', procs: [] }))).toThrow()
+})
+
+test('macOS parse: ps rows, vm_stat memory, args kept out of the result', () => {
+  const text = [
+    'self 900',
+    'cores 8',
+    'memtotal 17179869184',
+    'pagesize 16384',
+    'vm free: 100000',
+    'vm active: 300000',
+    'vm wired down: 100000',
+    'vm occupied by compressor: 50000',
+    'P   100     1 512000   1:02.50 Sat Nov 28 09:00:00 2026 /Users/me/.local/bin/claude',
+    'P   300   100 409600   0:10.00 Sat Nov 28 09:00:05 2026 node',
+    'P   900   100   2048   0:00.01 Sat Nov 28 09:20:00 2026 /bin/sh',
+    'A 100 /Users/me/.local/bin/claude --resume secret-token-here',
+    'A 300 node /x/mcp.js',
+  ].join('\n')
+  const raw = parseMac(text)
+  expect(raw.cores).toBe(8)
+  expect(raw.memUsed).toBe((300000 + 100000 + 50000) * 16384)
+  expect(raw.procs[0]!.cpuSec).toBe(62.5)
+  expect(raw.procs[0]!.name).toBe('claude')
+  expect(raw.claude.has(100)).toBe(true)
+  expect(raw.claude.has(300)).toBe(false)
+  expect(JSON.stringify(raw.procs).includes('secret')).toBe(false)
+  expect(findRoot(raw)?.pid).toBe(100)
+  expect(parseCpuTime('1-02:03:04')).toBe(86400 + 7384)
+})
+
+test('root: nearest Claude ancestor; a reused parent pid breaks the chain', () => {
+  const raw = parseWindows(winSample(baseRows()))
+  expect(findRoot(raw)?.pid).toBe(100)
+  // pid 100 now belongs to a claude.exe started AFTER the sampler: not its parent.
+  const reused = parseWindows(winSample([row(100, 50, 'claude.exe', T0 + 30 * MIN), row(900, 100, 'powershell.exe', T0 + 20 * MIN)]))
+  expect(findRoot(reused)).toBe(null)
+  expect(findRoot(parseWindows(winSample([row(900, 77, 'powershell.exe', T0)])))).toBe(null)
+})
+
+test('tree: descendants only, a younger process with a reused parent pid is left out', () => {
+  const rows = [...baseRows(), row(400, 310, 'esbuild.exe', T0 + 11 * MIN), row(500, 300, 'stray.exe', T0 - MIN)]
+  const raw = parseWindows(winSample(rows))
+  const root = raw.procs.find(p => p.pid === 100)!
+  const pids = treeOf(raw.procs, root).map(p => p.pid).sort((a, b) => a - b)
+  expect(pids).toEqual([100, 200, 300, 310, 400, 900])
+  expect(treeOf(raw.procs, { pid: 100, created: 'other' })).toEqual([])
+})
+
+const snapAt = (rows: Row[], at: number, prev: Snapshot | null, extra: Record<string, unknown> = {}) =>
+  nextSnapshot(parseWindows(winSample(rows, 900, extra)), prev, at, 'sess-a', IV)
+
+test('CPU %: delta over wall time over cores; first sample, pid reuse and odd gaps give null', () => {
+  const s1 = snapAt(baseRows(), T0 + 30 * MIN, null)
+  expect(s1.procs.every(p => p.cpuPct === null)).toBe(true)
+  expect(s1.cpu).toBe(null)
+  // 5 min later node 310 used 60 s more CPU: 60 / 300 / 4 cores = 5 %.
+  const s2 = snapAt(baseRows({ n300: 10, n310: 80 }), T0 + 35 * MIN, s1, { cpuIdle: '1600', cpuStamp: '3000' })
+  near(s2.procs.find(p => p.pid === 310)!.cpuPct, 5)
+  near(s2.cpu, 40)
+  // pid 310 reused by a new process: no delta against the old one.
+  const reused = baseRows({ n300: 10, n310: 0 }).map(r => (r[0] === 310 ? row(310, 200, 'node.exe', T0 + 34 * MIN) : r))
+  expect(snapAt(reused, T0 + 35 * MIN, s1).procs.find(p => p.pid === 310)!.cpuPct).toBe(null)
+  // A gap of 20 min (> 3 intervals) is not a rate.
+  expect(snapAt(baseRows(), T0 + 50 * MIN, s1).procs.every(p => p.cpuPct === null)).toBe(true)
+  expect(isRateGap(IV, IV)).toBe(true)
+  expect(isRateGap(IV / 5, IV)).toBe(false)
+  expect(windowsCpu('5', '10', '4', '20')).toBe(null)
+})
+
+test('idle: quiet in every sample sets idleSince; any CPU resets it', () => {
+  const s1 = snapAt(baseRows(), T0 + 30 * MIN, null)
+  const s2 = snapAt(baseRows(), T0 + 35 * MIN, s1)
+  expect(s2.procs.find(p => p.pid === 310)!.idleSince).toBe(T0 + 30 * MIN)
+  const s3 = snapAt(baseRows(), T0 + 40 * MIN, s2)
+  expect(s3.procs.find(p => p.pid === 310)!.idleSince).toBe(T0 + 30 * MIN)
+  const s4 = snapAt(baseRows({ n300: 10, n310: 30 }), T0 + 45 * MIN, s3)
+  expect(s4.procs.find(p => p.pid === 310)!.idleSince).toBe(null)
+})
+
+test('load and average: tree sums; the average counts each snapshot once and skips long gaps', () => {
+  const s1 = snapAt(baseRows(), T0 + 30 * MIN, null)
+  const s2 = snapAt(baseRows({ n300: 10, n310: 80 }), T0 + 35 * MIN, s1)
+  const root = s2.procs.find(p => p.pid === 100)!
+  const load = loadOf(s2, treeOf(s2.procs, root))
+  expect(load.count).toBe(5)
+  near(load.cpu, 5)
+  expect(load.mem).toBe((500 + 5 + 400 + 600 + 80) * 1024 ** 2)
+  let avg = addToAverage(null, { ...load, cpu: 2 }, IV)
+  avg = addToAverage(avg, { ...load, at: load.at + IV, cpu: 4 }, IV)
+  expect(addToAverage(avg, { ...load, at: load.at + IV, cpu: 99 }, IV)).toEqual(avg)
+  avg = addToAverage(avg, { ...load, at: load.at + 2 * IV, cpu: 8 }, IV)
+  near(averageCpu(avg), 6)
+  const gap = addToAverage(avg, { ...load, at: load.at + 10 * IV, cpu: 100 }, IV)
+  near(averageCpu(gap), 6)
+})
+
+test('lease: kept by its holder, taken when stale or ended, generation rises', () => {
+  expect(decideLease(null, 'a', T0, false)).toEqual({ isMine: true, next: { sessionId: 'a', renewedAt: T0, generation: 1 } })
+  const l = { sessionId: 'b', renewedAt: T0, generation: 4 }
+  expect(decideLease(l, 'a', T0 + 60_000, false).isMine).toBe(false)
+  expect(decideLease(l, 'a', T0 + 91_000, false).next?.generation).toBe(5)
+  expect(decideLease(l, 'a', T0 + 1_000, true).isMine).toBe(true)
+  // A clock that ran backwards is not expiry.
+  expect(decideLease(l, 'a', T0 - 10 * MIN, false).isMine).toBe(false)
+  expect(decideLease(l, 'b', T0 + 30_000, false).next).toEqual({ ...l, renewedAt: T0 + 30_000 })
+})
+
+test('files from other sessions are validated', () => {
+  expect(asSlot(slot({}), T0)).not.toBe(null)
+  expect(asSlot({ ...slot({}), v: 2 }, T0)).toBe(null)
+  expect(asSlot(slot({ heartbeatAt: T0 + 10 * MIN }), T0)).toBe(null)
+  expect(asSlot(slot({ tree: ['not a key'] }), T0)).toBe(null)
+  expect(asSlot('garbage', T0)).toBe(null)
+  expect(asSnapshot({ v: 1, at: T0, procs: [], cores: 0, memTotal: 1, history: [] }, T0)).toBe(null)
+})
+
+/** An ended session A whose dev server (310) and its child (400) survived; session B (claude 600) is live. */
+function orphanWorld(at: number, prev: Snapshot | null, rootAlive = false) {
+  const rows: Row[] = [
+    ...(rootAlive ? [row(100, 50, 'claude.exe', T0, 0, 1, CLAUDE_CMD)] : []),
+    row(310, 200, 'node.exe', T0 + 10 * MIN, 20, 600 * 1024 ** 2),
+    row(400, 310, 'esbuild.exe', T0 + 11 * MIN, 1, 50 * 1024 ** 2),
+    row(450, 1, 'Code.exe', T0 + 12 * MIN),
+    row(460, 1, 'chrome.exe', T0 + 12 * MIN, 0, 1, 'automated'),
+    row(600, 50, 'claude.exe', T0, 0, 1, CLAUDE_CMD),
+    row(610, 600, 'node.exe', T0 + MIN),
+  ]
+  const raw = parseWindows(winSample(rows))
+  return { raw, snap: nextSnapshot(raw, prev, at, 'sess-b', IV) }
+}
+
+const endedA = (tree: string[]) => slot({ endedAt: T0 + 40 * MIN, heartbeatAt: T0 + 40 * MIN, tree })
+const k = (pid: number, ms: number) => `${pid}@${ft(ms)}`
+const TREE_A = [k(100, T0), k(310, T0 + 10 * MIN), k(400, T0 + 11 * MIN), k(450, T0 + 12 * MIN), k(460, T0 + 12 * MIN), k(610, T0 + MIN)]
+
+test('orphans: due only after the grace and two snapshots; protected names, live trees and Claude are never due', () => {
+  const t1 = T0 + 45 * MIN
+  const w1 = orphanWorld(t1, null)
+  const r1 = findOrphans(w1.snap, [endedA(TREE_A)], w1.raw.claude, cfg, t1)
+  expect(Object.keys(r1.orphans).sort()).toEqual([k(310, T0 + 10 * MIN), k(400, T0 + 11 * MIN), k(460, T0 + 12 * MIN)].sort())
+  expect(r1.due).toEqual([])
+  // 5 min later: grace (10 min) not passed.
+  const t2 = t1 + 5 * MIN
+  const w2 = orphanWorld(t2, { ...w1.snap, orphans: r1.orphans })
+  const r2 = findOrphans(w2.snap, [endedA(TREE_A)], w2.raw.claude, cfg, t2)
+  expect(r2.due).toEqual([])
+  const t3 = t1 + 10 * MIN
+  const w3 = orphanWorld(t3, { ...w2.snap, orphans: r2.orphans })
+  const r3 = findOrphans(w3.snap, [endedA(TREE_A)], w3.raw.claude, cfg, t3)
+  expect(r3.due.map(d => d.pid).sort()).toEqual([310, 400, 460])
+  // Code.exe (protected), node 610 (inside live session B's tree) and claude are never listed.
+  expect(r3.due.some(d => d.pid === 450 || d.pid === 610 || d.pid === 600)).toBe(false)
+})
+
+test('orphans: nothing when the session is live, its root still runs, or a pid was reused', () => {
+  const t = T0 + 60 * MIN
+  const prevOrphans = { [k(310, T0 + 10 * MIN)]: { firstSeen: T0 + 30 * MIN, from: 'sess-a', count: 6 } }
+  const w = orphanWorld(t, null)
+  const snap = { ...w.snap, orphans: prevOrphans }
+  // Live (fresh heartbeat, no endedAt).
+  expect(findOrphans(snap, [slot({ heartbeatAt: t - MIN, tree: TREE_A })], w.raw.claude, cfg, t).due).toEqual([])
+  // Root still running with the same creation time.
+  const alive = orphanWorld(t, null, true)
+  expect(findOrphans({ ...alive.snap, orphans: prevOrphans }, [endedA(TREE_A)], alive.raw.claude, cfg, t).due).toEqual([])
+  // The slot recorded 310 with another creation time: a different process now has that pid.
+  expect(findOrphans(snap, [endedA([k(310, T0 + 2 * MIN)])], w.raw.claude, cfg, t).due).toEqual([])
+  // No root recorded: never.
+  expect(findOrphans(snap, [slot({ endedAt: t - 20 * MIN, rootPid: null, rootCreated: null, tree: TREE_A })], w.raw.claude, cfg, t).due).toEqual([])
+  // A firstSeen in the future (clock ran back) restarts the grace.
+  expect(findOrphans({ ...w.snap, orphans: { [k(310, T0 + 10 * MIN)]: { firstSeen: t + 5 * MIN, from: 'sess-a', count: 6 } } }, [endedA(TREE_A)], w.raw.claude, cfg, t).due).toEqual([])
+  // With the evidence in place, the same world IS due (so the cases above fail for their own reason).
+  expect(findOrphans(snap, [endedA(TREE_A)], w.raw.claude, cfg, t).due.map(d => d.pid)).toEqual([310])
+})
+
+test('orphans: a forward clock jump never shortens the grace; a stale previous snapshot resets the evidence', () => {
+  // Seen once at t1; the clock then jumps 2 h. The wall-clock span is met, the sample count (3 at 5-min intervals
+  // for a 10-min grace) is not.
+  const t1 = T0 + 45 * MIN
+  const w1 = orphanWorld(t1, null)
+  const r1 = findOrphans(w1.snap, [endedA(TREE_A)], w1.raw.claude, cfg, t1)
+  const t2 = t1 + 120 * MIN
+  expect(findOrphans({ ...w1.snap, at: t2, orphans: r1.orphans }, [endedA(TREE_A)], w1.raw.claude, cfg, t2).due).toEqual([])
+  // nextSnapshot drops evidence carried from a snapshot older than 3 intervals.
+  const w2 = orphanWorld(t2, { ...w1.snap, orphans: r1.orphans })
+  expect(w2.snap.orphans).toEqual({})
+  // ... and keeps it from one within the interval.
+  const w3 = orphanWorld(t1 + IV, { ...w1.snap, orphans: r1.orphans })
+  expect(Object.keys(w3.snap.orphans).length).toBe(3)
+})
+
+test('idle flags: heavy, quiet long enough and in 3 readings; never the root; early root children are maybe-MCP', () => {
+  const at = T0 + 90 * MIN
+  const procs: Proc[] = parseWindows(winSample(baseRows())).procs.map(p => ({ ...p, idleSince: T0 + 30 * MIN, idleCount: 3 }))
+  const root = procs.find(p => p.pid === 100)!
+  const flags = findIdle(treeOf(procs, root), root, new Set([100]), cfg, at)
+  expect(flags.map(f => f.pid).sort()).toEqual([300, 310])
+  expect(flags.find(f => f.pid === 300)!.maybeMcp).toBe(true)
+  expect(flags.find(f => f.pid === 310)!.maybeMcp).toBe(false)
+  expect(findIdle(treeOf(procs, root), root, new Set([100]), cfg, T0 + 50 * MIN)).toEqual([])
+  // Two readings are not enough, however long apart.
+  const two = procs.map(p => ({ ...p, idleCount: 2 }))
+  expect(findIdle(treeOf(two, root), root, new Set([100]), cfg, at)).toEqual([])
+})
+
+test('idle: an I/O counter that went backwards is unknown, not quiet', () => {
+  const s1 = snapAt(baseRows(), T0 + 30 * MIN, null)
+  // The previous reading had 10 000 bytes read; this one has 0.
+  const s2 = snapAt(baseRows(), T0 + 35 * MIN, {
+    ...s1, procs: s1.procs.map(p => (p.pid === 310 ? { ...p, ioRead: 10_000 } : p)),
+  })
+  const p = s2.procs.find(q => q.pid === 310)!
+  expect(p.ioRate).toBe(null)
+  expect(p.idleSince).toBe(null)
+  expect(p.idleCount).toBe(0)
+})
+
+test('macOS: the sampler’s own CPU reading is the machine CPU', () => {
+  const text = ['self 9', 'cores 8', 'memtotal 1000', 'cpuidle 63', 'P 9 1 10 0:00.01 Sat Nov 28 09:20:00 2026 sh'].join('\n')
+  const raw = parseMac(text)
+  expect(nextSnapshot(raw, null, T0, 'x', IV).cpu).toBe(37)
+  expect(parseMac(text.replace('cpuidle 63', 'cpuidle ')).cpuIdleRaw).toBe(null)
+})
+
+test('slot validation: a bad endedAt, a root without its time, a non-string name are refused', () => {
+  expect(asSlot({ ...slot({}), endedAt: 'yesterday' }, T0)).toBe(null)
+  expect(asSlot({ ...slot({}), endedAt: T0 + 10 * MIN }, T0)).toBe(null)
+  expect(asSlot({ ...slot({}), rootCreated: null }, T0)).toBe(null)
+  expect(asSlot({ ...slot({}), name: 5 }, T0)).toBe(null)
+  expect(asSlot(slot({ tree: ['300@Sat Nov 28 09:00:05 2026'] }), T0)).not.toBe(null)
+  expect(asSlot({ ...slot({}), load: { at: T0, cpu: 'x', mem: 1, memPct: 1, ioRate: null, count: 1 } }, T0)).toBe(null)
+})
+
+test('snapshot validation: a written snapshot reads back; any malformed part refuses the whole', () => {
+  const s1 = snapAt(baseRows(), T0 + 30 * MIN, null)
+  const s2 = snapAt(baseRows(), T0 + 35 * MIN, s1)
+  const at = T0 + 36 * MIN
+  const good = JSON.parse(JSON.stringify({ ...s2, orphans: { [k(310, T0 + 10 * MIN)]: { firstSeen: T0 + 30 * MIN, from: 'a', count: 2 } } }))
+  expect(asSnapshot(good, at)).not.toBe(null)
+  expect(asSnapshot({ ...good, history: [{ at: T0, cpu: 'high', mem: 3 }] }, at)).toBe(null)
+  expect(asSnapshot({ ...good, flags: { a: [{ key: 'x', pid: 1 }] } }, at)).toBe(null)
+  expect(asSnapshot({ ...good, orphans: { [k(310, T0 + 10 * MIN)]: { firstSeen: T0, from: 'a', count: 0 } } }, at)).toBe(null)
+  expect(asSnapshot({ ...good, alert: { since: T0, cpu: 'yes', mem: false } }, at)).toBe(null)
+  expect(asSnapshot({ ...good, procs: [{ ...good.procs[0], ioRead: 'lots' }] }, at)).toBe(null)
+  expect(asSnapshot({ ...good, cost: {} }, at)).toBe(null)
+  expect(asSnapshot({ ...good, intervalMs: '120000' }, at)).toBe(null)
+  expect(asSnapshot({ ...good, memTotal: Infinity }, at)).toBe(null)
+  expect(asSnapshot({ ...good, cpu: -3 }, at)).toBe(null)
+  const sl = slot({})
+  expect(asSlot({ ...sl, load: { at: T0 + 10 * MIN, cpu: 1, mem: 1, memPct: 1, ioRate: null, count: 1 } }, T0)).toBe(null)
+  expect(asSlot({ ...sl, load: { at: T0, cpu: -1, mem: 1, memPct: 1, ioRate: null, count: 1 } }, T0)).toBe(null)
+  expect(asSlot({ ...sl, load: { at: T0, cpu: 1, mem: 1, memPct: 1, ioRate: -5, count: 1 } }, T0)).toBe(null)
+  expect(asSlot({ ...sl, load: { at: T0, cpu: 1, mem: 1, memPct: 1, ioRate: 5, count: 1 } }, T0)).not.toBe(null)
+})
+
+test('orphans: evidence does not carry across a gap of two intervals (a 4-minute jump at a 2-minute interval)', () => {
+  const iv2 = 2 * MIN
+  const raw = (at: number) => orphanWorld(at, null).raw
+  const s1 = nextSnapshot(raw(T0 + 45 * MIN), null, T0 + 45 * MIN, 'b', iv2)
+  const r1 = findOrphans(s1, [endedA(TREE_A)], raw(0).claude, { ...cfg, orphanGraceMs: iv2 }, T0 + 45 * MIN)
+  const s2 = nextSnapshot(raw(0), { ...s1, orphans: r1.orphans }, T0 + 49 * MIN, 'b', iv2)
+  expect(s2.orphans).toEqual({})
+  expect(findOrphans(s2, [endedA(TREE_A)], raw(0).claude, { ...cfg, orphanGraceMs: iv2 }, T0 + 49 * MIN).due).toEqual([])
+  // One interval later instead: due.
+  const s3 = nextSnapshot(raw(0), { ...s1, orphans: r1.orphans }, T0 + 47 * MIN, 'b', iv2)
+  expect(findOrphans(s3, [endedA(TREE_A)], raw(0).claude, { ...cfg, orphanGraceMs: iv2 }, T0 + 47 * MIN).due.length).toBe(3)
+})
+
+test('sustained: every reading over the threshold across the window, two readings at least', () => {
+  const pts = (vals: (number | null)[], mem = 50) => vals.map((cpu, i) => ({ at: T0 + i * IV, cpu, mem }))
+  const at = T0 + 2 * IV
+  expect(sustained(pts([95, 92, 97]), at, IV, cfg)).toEqual({ cpu: true, mem: false })
+  expect(sustained(pts([95, 80, 97]), at, IV, cfg).cpu).toBe(false)
+  expect(sustained(pts([95, null, 97]), at, IV, cfg).cpu).toBe(false)
+  expect(sustained(pts([97]), T0, IV, cfg).cpu).toBe(false)
+  expect(sustained(pts([10, 10, 10], 93), at, IV, cfg)).toEqual({ cpu: false, mem: true })
+})
+
+test('confirmation ids: stable for one identity, different for another', () => {
+  expect(shortId('s', '310@1')).toBe(shortId('s', '310@1'))
+  expect(shortId('s', '310@1')).not.toBe(shortId('s', '310@2'))
+  expect(shortId('s', '310@1')).toMatch(/^g[0-9a-z]{1,4}$/)
+})
+
+test('band text', () => {
+  const load = { at: T0, cpu: 3.21, mem: 1.4 * 1024 ** 3, memPct: 2.2, ioRate: 2048, count: 4 }
+  expect(bandText({ load: null, average: null, machine: null, showIo: false, isRootKnown: true })).toBe('⚙ this session: measuring…')
+  expect(bandText({ load, average: null, machine: null, showIo: false, isRootKnown: false })).toContain('n/a')
+  const text = bandText({ load, average: { cpuWeighted: 630, cpuSeconds: 300, memWeighted: 570, memSeconds: 300, lastAt: T0 }, machine: { cpu: 41.4, memPct: 53.8 }, showIo: true, isRootKnown: true })
+  expect(text).toBe('⚙ this session: CPU 3.2% (avg 2.1%) · mem 1.4 GB 2.2% (avg 1.9%) · I/O 2 KB/s · computer CPU 41% · mem 54%')
+  expect(keyOf({ pid: 1, created: 'x' })).toBe('1@x')
+})

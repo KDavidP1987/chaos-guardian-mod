@@ -1,0 +1,13 @@
+{
+  "name": "chaos-guardian-mod",
+  "owner": { "name": "SkillEra IO, LLC", "url": "https://skillera.io" },
+  "plugins": [
+    {
+      "name": "chaos-guardian",
+      "source": "./",
+      "description": "See how much CPU and memory each Claude Code session takes, and keep the computer under 90% across all of them: stalled processes left by ended sessions are closed for you.",
+      "version": "0.1.0",
+      "category": "productivity"
+    }
+  ]
+}
