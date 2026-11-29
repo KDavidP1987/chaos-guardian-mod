@@ -149,6 +149,9 @@ test('CPU %: a process started since the previous reading counts all its CPU; on
   expect(snapAt(old, T0 + 35 * MIN, s1).procs.find(p => p.pid === 330)!.cpuPct).toBe(null)
   // No usable previous reading: still unknown.
   expect(snapAt(rows, T0 + 35 * MIN, null).procs.find(p => p.pid === 320)!.cpuPct).toBe(null)
+  // Started while the listing ran, just after the snapshot's time (11-29: status-line scripts): new, so counted.
+  const late = [...baseRows(), row(340, 100, 'bash.exe', T0 + 35 * MIN + 50, 3)]
+  near(snapAt(late, T0 + 35 * MIN, s1).procs.find(p => p.pid === 340)!.cpuPct, 0.25)
 })
 
 test('session tree: keeps a detached chain it saw before, adds job members, never an older reused pid', () => {

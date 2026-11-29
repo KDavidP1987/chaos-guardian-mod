@@ -9,11 +9,18 @@ import {
 } from './core'
 import type { GuardianConfig, KeeperReading, Raw } from './core'
 import {
-  ALLOW_MS, CLAIM_CAP, DEFAULT_HEAVY, DONT_POLL, FG_DEFAULT_TIMEOUT_MS, FG_MAX_TIMEOUT_MS, FG_SLACK_MS, UNKNOWN_CAP_MS, WAIT_LAPSE_MS,
-  asHeavyFile, finishedTasks, heavyPhrase, holderText, holders, holds, isTaskOver, minutesSince, newDescendants,
-  parseCpuNowMac, parseCpuNowWindows, parseHeavyList, precheck, rankOf, refusalText, updateBackground, waiters, waits,
+  ALLOW_MS, CLAIM_CAP, DEFAULT_HEAVY, dontPoll, FG_DEFAULT_TIMEOUT_MS, FG_MAX_TIMEOUT_MS, FG_SLACK_MS, OFFER_MS, UNKNOWN_CAP_MS, WAIT_LAPSE_MS,
+  asHeavyFile, finishedTasks, heavyPhrase, holderText, holders, holds, isGhost, isStandstill, isTaskOver, minutesSince, newDescendants,
+  overByAgentEnd, overByStopList, parseCpuNowMac, parseCpuNowWindows, parseHeavyList, precheck, rankOf, refusalText, updateBackground,
+  waiters, waits,
 } from './pacing'
-import type { KeyCheck, PaceConfig, SeenFile, Shell } from './pacing'
+import type { KeyCheck, PaceConfig, SeenFile, Shell, StopTask } from './pacing'
+import { capCommand, isCommitClear, isCommitHigh, keeperCommit, parseMemNowMac, parseMemNowWindows, warnStep } from './memguard'
+import {
+  LOG_NAME, OUT_LINES, SCAN_UNITS, clip, exitOf, isClean, isCrash, lineOf, mask, parseHeader, parseLog, parseLogName,
+  pruneNames, pushOut, pushRing, recoveryNote, render, slugOf, tagRuns, tailOf,
+} from './crashlog'
+import type { Alive, Header, Unit } from './crashlog'
 
 type Engine = EngineInterface
 
@@ -39,6 +46,10 @@ const othersAtom = atom({ plugin: 'chaos-guardian', key: 'others' } as const, []
 const writerAtom = atom({ plugin: 'chaos-guardian', key: 'writer' } as const, null)
 const signalsAtom = atom({ plugin: 'chaos-guardian', key: 'signals' } as const, [])
 const paceAtom = atom({ plugin: 'chaos-guardian', key: 'pace' } as const, [])
+/** 0.3 (C13 W1): sub-agents of this session that have ended, kept in $.state so a reload still knows them. */
+const endedAgentsAtom = atom({ plugin: 'chaos-guardian', key: 'endedAgents' } as const, [])
+/** 0.3 (C5): the computer's commit share for the band. */
+const commitAtom = atom({ plugin: 'chaos-guardian', key: 'commit' } as const, null)
 
 /** The module's own working state; a reload starts it over, the files and $.state keep the rest. */
 const S = {
@@ -100,6 +111,27 @@ const S = {
   pendingClears: new Set<number>(),
   /** A move whose claims are not yet confirmed at the new slot: the session record stays where it was until then. */
   isRecordPending: false,
+  // ── memory guard (0.3, C5–C8) ──
+  /** Refuse heavy commands at or above this commit share (pacingCommit); warn at commitWarn (≥ pacingCommit). */
+  commitLimit: 80,
+  commitWarn: 90,
+  /** Node heap cap in MB for heavy Node commands; 0 = off. */
+  nodeCapMB: 0,
+  memCache: null as null | { at: number; pct: number | null; source: 'keeper' | 'measured' | 'unknown' },
+  /** The warning fires once per episode; re-armed below commitWarn − 5. */
+  warnArmed: true,
+  /** A heavy command was refused for commit: free slots are not offered until commit is 5 points under the limit. */
+  commitHeld: false,
+  lastNoReadingAt: 0,
+  lastMemLogged: null as number | null,
+  // ── no standstill (0.3, C13) ──
+  /** Start a turn in this session when the slot it waited for is offered and it is idle (K2). */
+  resumeWhenFree: true,
+  offerN: 0,
+  /** Offers this incarnation is submitting now; a `sending` offer not in it was left by an older one (Q6). */
+  sendingNow: new Set<string>(),
+  /** Ghost claims of this session already reported to the person (Q3: an alert, never a release). */
+  ghostAlerted: new Set<string>(),
 }
 
 const pad = (n: number) => String(n).padStart(2, '0')
@@ -509,6 +541,8 @@ async function tick($: Engine) {
     }
     await consume($, at)
     await paceTick($, at)
+    // 0.3 (C5, C7): the commit reading for the band and the crash log, and the early warning.
+    await commitWarning($, at).catch(() => undefined)
   } finally {
     S.isBusy = false
   }
@@ -567,14 +601,26 @@ async function seenFiles($: Engine, at: number): Promise<SeenFile[]> {
       if (S.record !== null && file.sessionId === S.record.sessionId) continue
       if (owner !== undefined && owner.slot !== n) continue
     }
-    out.push({ slot: n, file, mtimeMs: en.mtimeMs, isOwnerLive: owner !== undefined && !isSlotEnded(owner, at), project: owner?.name ?? '' })
+    out.push({ slot: n, file, mtimeMs: en.mtimeMs, isOwnerLive: owner !== undefined && !isSlotEnded(owner, at), project: owner?.name ?? '', ownerIdleSince: idleSince(owner) })
   }
   if (S.record && S.slot >= 0) out.push(mineAsSeen())
   return out
 }
 
+/** The main loop entered or left a turn (0.3, C13 K1): recorded and written at once, not at the next tick. */
+async function setBusy($: Engine, busy: boolean) {
+  if (S.record === null || S.record.busy === busy) return
+  S.record = { ...S.record, busy, busyAt: await $.clock.now() }
+  await writeSlot($).catch(() => undefined)
+}
+
+/** Since when a session's main loop has been idle (0.3, C13 K1); null while busy or unknown (older records). */
+const idleSince = (s: Slot | undefined | null): number | null =>
+  s !== undefined && s !== null && s.busy === false ? (typeof s.busyAt === 'number' ? s.busyAt : s.heartbeatAt) : null
+
 const mineAsSeen = (): SeenFile => ({
   slot: S.slot, file: { v: 1, sessionId: S.record!.sessionId, gen: Math.max(1, S.heavyGen), claims: S.mine }, mtimeMs: 0, isOwnerLive: true, project: project(),
+  ownerIdleSince: idleSince(S.record),
 })
 
 /**
@@ -757,16 +803,79 @@ async function cpuNow($: Engine, at: number): Promise<{ cpu: number | null; sour
   return S.cpuCache
 }
 
+/**
+ * The computer's commit share now (0.3, C5, R11): the keeper's counters when fresh by their own time, else one
+ * mem-now script reading; cached 15 s. Null when neither can be had (the gate then lets the command run, C6).
+ */
+async function memNow($: Engine, at: number, maxAgeMs = 15_000): Promise<number | null> {
+  if (S.memCache !== null && at - S.memCache.at <= maxAgeMs && S.memCache.at <= at) return S.memCache.pct
+  let pct: number | null = null
+  let source: 'keeper' | 'measured' | 'unknown' = 'unknown'
+  if (S.isWindows && S.keeperState === 'running') {
+    pct = keeperCommit(S.keeper?.reading ?? null, at)
+    if (pct !== null) source = 'keeper'
+  }
+  // One script run per refresh; a failed one is cached like a good one (code review r1 #3).
+  if (pct === null) {
+    try {
+      const r = await $.process.run(argv(S.isWindows ? 'mem-now-windows.ps1' : 'mem-now-macos.sh'), { timeoutMs: 10_000 })
+      pct = r.exitCode === 0 ? (S.isWindows ? parseMemNowWindows(r.stdout) : parseMemNowMac(r.stdout, S.commitLimit)) : null
+      if (pct !== null) source = 'measured'
+    } catch {
+      pct = null
+    }
+  }
+  S.memCache = { at, pct, source }
+  await update($, commitAtom, () => (pct === null ? null : { pct, approx: !S.isWindows }))
+  return pct
+}
+
+/**
+ * The early warning (0.3, C7), once per episode: a toast to the person and one note to this session's own Claude
+ * (tellClaude), naming the biggest memory users. Never closes anything.
+ */
+async function commitWarning($: Engine, at: number) {
+  // Interactive sessions only: a headless one has no person to warn (code review r1 #4).
+  if (!S.isInteractive) return
+  // The keeper's counters cost nothing; without it a script reading is taken at most every 2 minutes here.
+  const isKeeper = S.isWindows && S.keeperState === 'running'
+  const pct = await memNow($, at, isKeeper ? 15_000 : 2 * 60_000)
+  // A MEM line when commit moved 5 points since the last one (C1).
+  if (pct !== null && (S.lastMemLogged === null || Math.abs(pct - S.lastMemLogged) >= 5)) {
+    S.lastMemLogged = pct
+    logLine($, `MEM commit ${Math.round(pct)}%`)
+  }
+  const step = warnStep(S.warnArmed, pct, S.commitWarn)
+  S.warnArmed = step.armed
+  if (!step.warn || pct === null) return
+  logLine($, `MEM commit ${Math.round(pct)}% (warning at ${S.commitWarn}%)`)
+  const procs = (await procTable($, at).catch(() => null)) ?? []
+  const top = [...procs].sort((a, b) => b.mem - a.mem).slice(0, 3)
+  const mineKeys = new Set(S.record?.tree ?? [])
+  const own = procs.filter(p => mineKeys.has(keyOf(p))).sort((a, b) => b.mem - a.mem).slice(0, 3)
+  const names = top.map(p => `${p.name} ${bytes(p.mem)}`).join(', ')
+  $.ui.toast(`chaos-guardian: memory is ${Math.round(pct)}% committed (RAM + page file). New heavy commands are held${names ? `; biggest users: ${names}` : ''}.`)
+  await note($, `⚠ memory ${Math.round(pct)}% committed · heavy commands held`, at, 10 * 60_000)
+  if (!S.tellClaude) return
+  const ownText = own.length > 0 ? ` This session's biggest processes: ${own.map(p => `${p.name} (pid ${p.pid}) ${bytes(p.mem)}`).join(', ')}; /guardian lists their close handles, but ask the user before closing any.` : ''
+  await $.session
+    .append({ message: { type: 'user', content: [{ type: 'text', text: `chaos-guardian: the computer's memory is ${Math.round(pct)}% committed (RAM + page file; warning at ${S.commitWarn}%). Do not start heavy commands (tests, builds, installs) until it falls; prefer light work, and finish or stop background runs you no longer need.${ownText}` }] } })
+    .catch(() => undefined)
+}
+
 /** The refusal the model reads; a repeat for the same agent within 2 minutes is one short line (D8). */
 async function refuse($: Engine, phrase: string, agent: string | null, reason: string, at: number): Promise<{ deny: string }> {
   const key = agent ?? 'main'
   const last = S.lastRefusal.get(key) ?? 0
   S.lastRefusal.set(key, at)
+  logLine($, `PACE refused ${phrase}${agent ? ` [agent ${agent.slice(0, 8)}]` : ''}: ${reason}`)
   if (at - S.lastEpisodeAt > 10 * 60_000) $.ui.toast(`chaos-guardian paced ${phrase}: ${reason}`)
   S.lastEpisodeAt = at
   await note($, `⏸ paced: ${phrase} waits (${reason}) · /pace`, at, 5 * 60_000)
-  if (at - last < 2 * 60_000) return { deny: `chaos-guardian pacing: ${phrase} still waits (${reason}). ${DONT_POLL}` }
-  return { deny: refusalText(phrase, reason, S.pace.heavySlots) }
+  // Only the main loop is woken (K2); a sub-agent's refusal does not promise it.
+  const resumes = S.resumeWhenFree && S.isInteractive && agent === null
+  if (at - last < 2 * 60_000) return { deny: `chaos-guardian pacing: ${phrase} still waits (${reason}). ${dontPoll(resumes)}` }
+  return { deny: refusalText(phrase, reason, S.pace.heavySlots, resumes) }
 }
 
 type Admission = { id: string } | { deny: string }
@@ -840,6 +949,19 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
       await save($)
       return refuse($, phrase, agent, `The computer's CPU is at ${Math.round(cpu.cpu)}% (pacing limit ${S.pace.pacingCpu}%)`, at2)
     }
+    // 0.3 (C6): commit memory. A missing reading lets the command run (missing data is not a broken state).
+    const commit = await memNow($, at2)
+    if (commit === null && at2 - S.lastNoReadingAt > 10 * 60_000) {
+      S.lastNoReadingAt = at2
+      logLine($, 'PACE no-commit-reading')
+    }
+    if (isCommitHigh(commit, S.commitLimit)) {
+      S.mine = S.mine.filter(x => x.id !== c.id)
+      addWait(phrase, agent, at2)
+      S.commitHeld = true
+      await save($)
+      return refuse($, phrase, agent, `The computer's memory is ${Math.round(commit!)}% committed (pacing limit ${S.commitLimit}%; RAM + page file). If you must run it, run a smaller part (one test file) or fewer workers`, at2)
+    }
     if (dropWait(agent)) await save($)
     S.lastRefusal.delete(agent ?? 'main')
     return { id: c.id }
@@ -856,14 +978,46 @@ async function procTable($: Engine, at: number): Promise<Proc[] | null> {
   return got?.raw.procs ?? null
 }
 
+/** This session's sub-agents that have ended (0.3, C13 W1), from $.state so a reload still knows them. */
+async function endedAgents($: Engine): Promise<Set<string>> {
+  return new Set(((await read($, endedAgentsAtom)) as { id: string; at: number }[]).map(a => a.id))
+}
+
+/**
+ * A sub-agent's loop ended (0.3, C13 V1, W1): remembered in $.state, and its background claims that end with it
+ * (`endsWithAgent`) are released. Runs in the pacing queue, as conversion does, so either order ends with no claim.
+ */
+function agentEnded($: Engine, agentId: string) {
+  void enqueue(async () => {
+    const at = await $.clock.now()
+    await update($, endedAgentsAtom, (all: { id: string; at: number }[]) =>
+      [...all.filter(a => a.id !== agentId && at - a.at < 24 * 60 * 60_000), { id: agentId, at }].slice(-200))
+    const over = overByAgentEnd(S.mine, new Set([agentId]))
+    if (over.length === 0) return
+    S.mine = S.mine.filter(c => !over.includes(c.id))
+    await save($)
+  }).catch(() => undefined)
+}
+
+/** The main loop stopped (0.3, C13 Q4): background claims its Stop list proves over are released. */
+function stopListed($: Engine, tasks: StopTask[] | undefined, stopAt: number) {
+  if (!Array.isArray(tasks)) return
+  void enqueue(async () => {
+    const over = overByStopList(S.mine, tasks, stopAt)
+    if (over.length === 0) return
+    S.mine = S.mine.filter(c => !over.includes(c.id))
+    await save($)
+  }).catch(() => undefined)
+}
+
 /** A call ended: release its claim, or turn it into a background claim bound to its processes (D3). */
-function finishCall($: Engine, id: string, inc: string, taskId: string | null) {
+function finishCall($: Engine, id: string, inc: string, taskId: string | null, endsWithAgent = false) {
   void (async () => {
     S.inFlight.delete(id)
     const at = await $.clock.now()
     if ((await read($, writerAtom)) !== inc) {
       // An older incarnation may not write (N1): the current writer applies this.
-      const signal: PaceSignal = taskId === null ? { kind: 'release', id } : { kind: 'convert', id, taskId, at }
+      const signal: PaceSignal = taskId === null ? { kind: 'release', id } : { kind: 'convert', id, taskId, at, endsWithAgent }
       await update($, signalsAtom, (all: PaceSignal[]) => [...all, signal].slice(-64))
       return
     }
@@ -873,11 +1027,16 @@ function finishCall($: Engine, id: string, inc: string, taskId: string | null) {
       } else {
         const c = S.mine.find(x => x.id === id)
         if (c === undefined) return
-        const procs = S.root !== null ? await procTable($, at) : null
-        const keys = procs !== null && S.root !== null ? newDescendants(procs, S.root, c.claimAt) : []
-        const bg: Claim = { ...c, kind: 'bg', taskId: /^[A-Za-z0-9_-]{1,64}$/.test(taskId) ? taskId : undefined, convertedAt: at, keys, deadline: 0,
-          seenAliveAt: keys.length > 0 ? at : null, unknownSince: keys.length > 0 ? null : at }
-        S.mine = S.mine.map(x => (x.id === id ? bg : x))
+        // Its agent already ended, and the task ended with it (V1): no claim at all.
+        if (endsWithAgent && c.agent !== null && (await endedAgents($)).has(c.agent)) {
+          S.mine = S.mine.filter(x => x.id !== id)
+        } else {
+          const procs = S.root !== null ? await procTable($, at) : null
+          const keys = procs !== null && S.root !== null ? newDescendants(procs, S.root, c.claimAt) : []
+          const bg: Claim = { ...c, kind: 'bg', taskId: /^[A-Za-z0-9_-]{1,64}$/.test(taskId) ? taskId : undefined, convertedAt: at, keys, deadline: 0,
+            seenAliveAt: keys.length > 0 ? at : null, unknownSince: keys.length > 0 ? null : at, ...(endsWithAgent && c.agent !== null ? { endsWithAgent: true } : {}) }
+          S.mine = S.mine.map(x => (x.id === id ? bg : x))
+        }
       }
       await save($)
     })
@@ -892,6 +1051,130 @@ function releaseTasks($: Engine, taskIds: string[]) {
     S.mine = S.mine.filter(c => !(c.kind === 'bg' && c.taskId !== undefined && taskIds.includes(c.taskId)))
     if (S.mine.length !== before) await save($)
   }).catch(() => undefined)
+}
+
+// ── no standstill: release requests and offers (0.3, C13 R9, K2, Q5, Q6, W3) ───────────────────────────────────
+
+// One file per request, `release-<owner session>-<claim id>.json`, written once by the asking session (no shared
+// read-modify-write, so two askers never lose each other's request; code review r1 #4). The owner honours a fresh
+// one and empties it ($.fs has no delete).
+type ReleaseAsk = { v: 1; id: string; at: number }
+const SAFE_ID = /^[A-Za-z0-9_-]{1,64}$/
+const releasePrefix = (sessionId: string) => `release-${sessionId}-`
+const RELEASE_ASK_MS = 60 * 60_000
+
+function asReleaseAsk(v: unknown, at: number): ReleaseAsk | null {
+  if (typeof v !== 'object' || v === null) return null
+  const a = v as ReleaseAsk
+  if (a.v !== 1 || typeof a.id !== 'string' || !SAFE_ID.test(a.id) || typeof a.at !== 'number') return null
+  return at - a.at < RELEASE_ASK_MS && a.at <= at + 60_000 ? a : null
+}
+
+/** Claim ids another session asked this one to release within the last hour, with their files. */
+async function releaseRequests($: Engine, at: number): Promise<Map<string, string>> {
+  const out = new Map<string, string>()
+  const base = await folder($)
+  // Built into a path: a session id that is not a plain id is never used (code review r1 #5).
+  if (base === null || S.record === null || !SAFE_ID.test(S.record.sessionId) || !(await $.fs.exists(heavyDir(base)))) return out
+  const prefix = releasePrefix(S.record.sessionId)
+  for (const en of await $.fs.list(heavyDir(base))) {
+    if (!en.name.startsWith(prefix) || !en.name.endsWith('.json')) continue
+    const path = `${heavyDir(base)}/${en.name}`
+    const ask = asReleaseAsk(await readJson($, path), at)
+    if (ask !== null && en.name === `${prefix}${ask.id}.json`) out.set(ask.id, path)
+  }
+  return out
+}
+
+/** Asks the session that owns a claim to release it (only the owner writes its heavy file). */
+async function askRelease($: Engine, owner: string, claimId: string, at: number): Promise<boolean> {
+  const base = await folder($)
+  if (base === null || !SAFE_ID.test(owner) || !SAFE_ID.test(claimId)) return false
+  const path = `${heavyDir(base)}/${releasePrefix(owner)}${claimId}.json`
+  await $.fs.write(path, JSON.stringify({ v: 1, id: claimId, at } satisfies ReleaseAsk))
+  return asReleaseAsk(await readJson($, path), at)?.id === claimId
+}
+
+/** Tells this session's Claude, at its next request, that the slot is free for commands refused earlier. */
+async function appendFree($: Engine, phrases: string[], fromAgents = false) {
+  const list = [...new Set(phrases)].join(', ')
+  $.ui.toast(`chaos-guardian: the heavy slot is free; ${list} can run now`)
+  await note($, `▶ heavy slot free: ${list} can run now`, await $.clock.now(), 2 * 60_000)
+  const text = fromAgents
+    ? `chaos-guardian pacing: the heavy slot is free now. Sub-agents of this session were refused earlier (${list}); if that work still matters, decide what to run next; do not rerun their commands yourself just because of this note.`
+    : `chaos-guardian pacing: the heavy slot is free now; you may run ${list} (it was refused earlier).`
+  await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } }).catch(() => undefined)
+}
+
+/**
+ * Offers the free slot to this session's tickets first in line (K2). An idle main loop is woken with a turn of its
+ * own when resumeWhenFree is on; the offer is saved as `sending` (verified) before the prompt is submitted, so a
+ * reload never submits it twice (Q5, Q6). Everything else gets the note at its next request (`quiet`). At most one
+ * submit per tick; every offer reserves the slot for OFFER_MS from when it was made (W3).
+ */
+async function offerSlot($: Engine, offered: Claim[], at: number) {
+  const main = offered.find(c => c.agent === null)
+  const wake = main !== undefined && S.resumeWhenFree && S.isInteractive && S.record?.busy === false ? main : undefined
+  const quiet = offered.filter(c => c !== wake)
+  const ids = new Map(offered.map(c => [c.id, `${S.inc}-o${++S.offerN}`]))
+  S.mine = S.mine.map(c => (quiet.some(q => q.id === c.id) ? { ...c, offer: 'quiet', offerId: ids.get(c.id), offerAt: at } : c))
+  const quietMain = quiet.filter(c => c.agent === null).map(c => c.phrase)
+  const quietSubs = quiet.filter(c => c.agent !== null).map(c => c.phrase)
+  if (quietMain.length > 0) await appendFree($, quietMain)
+  if (quietSubs.length > 0) await appendFree($, quietSubs, true)
+  if (wake === undefined) return
+  S.mine = S.mine.map(c => (c.id === wake.id ? { ...c, offer: 'sending', offerId: ids.get(c.id), offerAt: at } : c))
+  await submitWake($, wake, at)
+}
+
+/**
+ * The main loop went idle (C13 K2): a `quiet` offer it has not acted on, still within OFFER_MS, becomes a wake-up,
+ * since its note waits for a request that an ended turn never makes.
+ */
+function wakeIfOffered($: Engine) {
+  if (!S.pacing || !S.resumeWhenFree || !S.isInteractive) return
+  void enqueue(async () => {
+    const at = await $.clock.now()
+    const c = S.mine.find(x => x.kind === 'wait' && x.agent === null && x.offer === 'quiet' && x.offerAt != null && at - x.offerAt <= OFFER_MS)
+    if (c === undefined || S.record?.busy !== false) return
+    S.mine = S.mine.map(x => (x.id === c.id ? { ...x, offer: 'sending' } : x))
+    await submitWake($, c, at)
+  }).catch(() => undefined)
+}
+
+/** Saves a `sending` offer (verified), then submits the wake-up prompt; an unsaved offer is never submitted (Q5). */
+async function submitWake($: Engine, wake: Claim, at: number) {
+  S.sendingNow.add(wake.id)
+  if (!(await save($))) {
+    // Not recorded: no turn is started on an unsaved offer; the note reaches the next request instead.
+    S.sendingNow.delete(wake.id)
+    S.mine = S.mine.map(c => (c.id === wake.id ? { ...c, offer: 'quiet' } : c))
+    await appendFree($, [wake.phrase])
+    return
+  }
+  $.ui.toast(`chaos-guardian: the heavy slot is free; resuming this session to run ${wake.phrase}`)
+  await note($, `▶ heavy slot free: resumed to run ${wake.phrase}`, at, 2 * 60_000)
+  const text = `chaos-guardian pacing: the heavy slot is free now. ${wake.phrase} was refused earlier because another session held it; you may run it now and carry on with the work it belonged to.`
+  // Not awaited inside the pacing queue: the submitted turn's own heavy command must be able to enter it.
+  // A rejected submit is no wake-up: the offer turns quiet and the note is appended instead (code review r1 #3).
+  // A reload meanwhile hands the record to the new incarnation, which settles `sending` itself (code review r2 #1).
+  const inc = S.inc
+  void $.prompt
+    .submit({ text })
+    .then(
+      () => true,
+      () => false,
+    )
+    .then(isSent =>
+      enqueue(async () => {
+        if (S.inc !== inc || (await read($, writerAtom)) !== inc) return
+        S.sendingNow.delete(wake.id)
+        S.mine = S.mine.map(c => (c.id === wake.id && c.offer === 'sending' ? { ...c, offer: isSent ? 'sent' : 'quiet' } : c))
+        if (!isSent) await appendFree($, [wake.phrase])
+        await save($)
+      }),
+    )
+    .catch(() => undefined)
 }
 
 /** The pacing part of every tick: signals, deadlines, background liveness, wait tickets, notification, heal. */
@@ -909,8 +1192,26 @@ async function paceTick($: Engine, at: number) {
     if (signals.length > 0) {
       for (const s of signals) {
         if (s.kind === 'release') S.mine = S.mine.filter(c => c.id !== s.id)
-        else S.mine = S.mine.map(c => (c.id === s.id ? { ...c, kind: 'bg', taskId: s.taskId ?? undefined, convertedAt: s.at, keys: [], deadline: 0, unknownSince: s.at } : c))
+        else {
+          const flag = s.endsWithAgent === true ? { endsWithAgent: true } : {}
+          S.mine = S.mine.map(c => (c.id === s.id ? { ...c, kind: 'bg', taskId: s.taskId ?? undefined, convertedAt: s.at, keys: [], deadline: 0, unknownSince: s.at, ...flag } : c))
+        }
       }
+      // A converted claim whose agent ended before the signal was applied (V1, W1).
+      const over = overByAgentEnd(S.mine, await endedAgents($))
+      if (over.length > 0) S.mine = S.mine.filter(c => !over.includes(c.id))
+    }
+    // /pace release <id> typed in another session (0.3, C13 R9): the owner honours it.
+    const asked = await releaseRequests($, at).catch(() => new Map<string, string>())
+    for (const [id, path] of asked) {
+      const c = S.mine.find(x => x.kind !== 'wait' && x.id === id)
+      if (c !== undefined) {
+        S.mine = S.mine.filter(x => x.id !== id)
+        $.ui.toast(`chaos-guardian: ${c.phrase}'s heavy slot was released from another session (/pace release)`)
+        await journal($, [{ at, action: 'pace-release', name: c.phrase, pid: 0, mem: 0, reason: 'released with /pace release from another session', result: 'released' }], true)
+      }
+      // Emptied once read, honoured or not (a claim already gone): it is never read as fresh again.
+      await $.fs.write(path, '{}').catch(() => undefined)
     }
     const os = osName()
     // Foreground: a call still in flight here is renewed; one this incarnation does not track is unknown after its
@@ -932,33 +1233,39 @@ async function paceTick($: Engine, at: number) {
           kept.push(c)
           continue
         }
-        const next = due ? updateBackground(c, procs, at, S.pace, os) : (c.unknownSince != null && at > c.unknownSince + Math.min(S.pace.backgroundHoldMs, UNKNOWN_CAP_MS) ? null : c)
-        if (next !== null) kept.push(next)
-        else if (c.unknownSince != null) {
-          $.ui.toast(`chaos-guardian: released the heavy slot of ${c.phrase} after ${minutes(at - c.unknownSince)} without proof it ended; heavy work may overlap it`)
-          await note($, `heavy slot: released ${c.phrase} without proof it ended`, at, 10 * 60_000)
+        // Released only on evidence (0.3, C13 Q3): processes seen and then gone, the Stop list, the agent's end,
+        // or /pace release. Unknown liveness past the hold is reported once, never released on time.
+        const next = due ? updateBackground(c, procs, at, S.pace, os) : c
+        if (next === null) continue
+        kept.push(next)
+        if (next.unknownSince != null && at - next.unknownSince > S.pace.backgroundHoldMs && !S.ghostAlerted.has(next.id)) {
+          S.ghostAlerted.add(next.id)
+          const id = next.id.slice(-6)
+          $.ui.toast(`chaos-guardian: ${next.phrase} has held the heavy slot ${minutes(at - next.unknownSince)} and it is not known whether it still runs; if it has ended, type /pace release ${id}`)
+          await note($, `heavy slot: ${next.phrase} may have ended · /pace release ${id}`, at, 30 * 60_000)
         }
       }
       S.mine = kept
     }
-    // Wait tickets: lapse, then offer the slot to this session's oldest waiter when it is first in line (D5, E6).
-    S.mine = S.mine.filter(c => c.kind !== 'wait' || at <= c.deadline)
-    const mineWaiting = S.mine.filter(c => c.kind === 'wait' && (c.notifiedAt === null || c.notifiedAt === undefined))
-    if (mineWaiting.length > 0) {
+    // Wait tickets: lapse (a ticket with an offer ends OFFER_MS after it), then offer the slot to this session's
+    // waiters first in line (D5, E6; 0.3 C13 K2, R7, W3).
+    S.mine = S.mine.filter(c => c.kind !== 'wait' || (c.offerAt != null ? at - c.offerAt <= OFFER_MS : at <= c.deadline))
+    // An offer left `sending` by an older incarnation may already have started a turn: never submitted again (Q6).
+    for (const c of S.mine.filter(x => x.kind === 'wait' && x.offer === 'sending' && !S.sendingNow.has(x.id))) {
+      S.mine = S.mine.map(x => (x.id === c.id ? { ...x, offer: 'sent' } : x))
+      await appendFree($, [c.phrase])
+    }
+    const mineWaiting = S.mine.filter(c => c.kind === 'wait' && c.offerAt == null && c.notifiedAt == null)
+    // Refused for memory (C6): nothing is offered until commit is 5 points under the limit.
+    if (S.commitHeld && isCommitClear(await memNow($, at), S.commitLimit)) S.commitHeld = false
+    if (mineWaiting.length > 0 && !S.commitHeld) {
       const files = await seenFiles($, at)
       const check = await keyCheck($, at)
       const used = holders(files, S.record!.sessionId, at, S.pace, check, os).reduce((s, h) => s + h.weight, 0)
-      const queue = waiters(files, at)
+      const queue = waiters(files, at, 'offer')
       const free = S.pace.heavySlots - used
-      for (const w of queue.slice(0, Math.max(0, free))) {
-        if (w.sessionId !== S.record!.sessionId) continue
-        S.mine = S.mine.map(c => (c.id === w.claim.id ? { ...c, notifiedAt: at } : c))
-        $.ui.toast(`chaos-guardian: the heavy slot is free; ${w.claim.phrase} can run now`)
-        await note($, `▶ heavy slot free: ${w.claim.phrase} can run now`, at, 2 * 60_000)
-        await $.session
-          .append({ message: { type: 'user', content: [{ type: 'text', text: `chaos-guardian pacing: the heavy slot is free now; you may run ${w.claim.phrase} (it was refused earlier).` }] } })
-          .catch(() => undefined)
-      }
+      const offered = queue.slice(0, Math.max(0, free)).filter(w => w.sessionId === S.record!.sessionId).map(w => w.claim)
+      if (offered.length > 0) await offerSlot($, offered, at)
     }
     if (S.pendingClears.size > 0) await clearPending($)
     // A live owner rewrites its claims every tick, so a torn write heals (E2). Nothing to write when there are none
@@ -972,16 +1279,22 @@ async function paceReport($: Engine, at: number): Promise<string> {
   const files = await seenFiles($, at)
   const check = await keyCheck($, at)
   const hs = holders(files, S.record?.sessionId ?? '', at, S.pace, check, osName())
-  const queue = waiters(files, at)
+  const queue = waiters(files, at, 'offer')
   const cpu = S.cpuCache
+  const stuck = isStandstill(hs, queue, files, at)
+  const ghost = hs.find(h => h.claim !== null && isGhost(h.claim))
   const lines = [
     `Pacing: ${S.isPaceOff ? 'OFF for this session (/pace on)' : 'on'} · ${S.pace.heavySlots} heavy command${S.pace.heavySlots > 1 ? 's' : ''} at a time · CPU limit ${S.pace.pacingCpu}%${S.allowUntil >= at ? ' · next heavy command allowed (/pace allow)' : ''}`,
     `CPU: ${cpu ? `${pct(cpu.cpu)} (${cpu.source}, ${minutes(at - cpu.at)} ago)` : 'not read yet'}${S.bgCost ? ` · background check ${(S.bgCost.wallMs / 1000).toFixed(1)} s` : ''}`,
+    `Memory (commit, RAM + page file): ${S.memCache?.pct != null ? `${pct(S.memCache.pct)} (${S.memCache.source}, ${minutes(at - S.memCache.at)} ago)` : 'not read yet'} · limit ${S.commitLimit}% · warning ${S.commitWarn}%${S.commitHeld ? ' · offers held until it falls 5 points under the limit' : ''}${S.nodeCapMB > 0 ? ` · Node cap ${S.nodeCapMB} MB` : ''}`,
     hs.length === 0 ? 'Heavy slot: free' : 'Heavy slot:',
-    ...hs.map(h => `  ${h.mine && h.claim ? h.claim.id.slice(-6).padEnd(7) : '       '}${holderText(h, at)}${h.claim?.unknownSince != null ? ' (not known whether it still runs)' : ''}`),
-    ...(queue.length > 0 ? ['Waiting:', ...queue.map(w => `  ${w.project}: ${w.claim.phrase}, since ${minutesSince(at, w.claim.since ?? w.claim.claimAt)} min${w.claim.notifiedAt ? ' (offered the slot)' : ''}`)] : []),
+    ...hs.map(h => `  ${h.claim ? h.claim.id.slice(-6).padEnd(7) : '       '}${holderText(h, at)}${h.claim?.unknownSince != null ? ' (not known whether it still runs)' : ''}`),
+    ...(queue.length > 0 ? ['Waiting:', ...queue.map(w => `  ${w.project}: ${w.claim.phrase}, since ${minutesSince(at, w.claim.since ?? w.claim.claimAt)} min${w.claim.notifiedAt || w.claim.offerAt ? ' (offered the slot)' : ''}`)] : []),
+    stuck && ghost?.claim
+      ? `⚠ Possible standstill: the only hold is ${ghost.claim.phrase}, not known to still run, and every waiting session is idle. If it has ended, type /pace release ${ghost.claim.id.slice(-6)} (works from any session).`
+      : '',
     S.storageFailed ? '⚠ pacing could not write its record; heavy commands are refused until it can (or /pace off).' : '',
-    'Commands: /pace allow (next heavy command skips the checks once) · /pace off|on · /pace release <id> (free a hold of this session)',
+    'Commands: /pace allow (next heavy command skips the checks once) · /pace off|on · /pace release <id> (free a hold; another session\'s too)',
   ]
   return lines.filter(Boolean).join('\n')
 }
@@ -1002,7 +1315,20 @@ async function paceCommand($: Engine, args: string): Promise<string> {
     case 'release': {
       const id = (arg ?? '').trim()
       const c = S.mine.find(x => x.kind !== 'wait' && x.id.endsWith(id) && id.length >= 4)
-      if (!c) return `No hold ${id || '(none given)'} in this session. /pace lists the ids; another session's hold is released in that session.`
+      if (!c) {
+        // Another session's hold (0.3, C13 R9): only its owner writes its file, so it is asked to release it.
+        const files = id.length >= 4 ? await seenFiles($, at) : []
+        for (const s of files) {
+          if (s.file === 'unreadable' || s.file.sessionId === S.record?.sessionId) continue
+          const other = s.file.claims.find(x => x.kind !== 'wait' && x.id.endsWith(id))
+          if (other === undefined) continue
+          if (!s.isOwnerLive) return `${other.phrase} belongs to a session that has ended (${s.project || 'unknown'}); its hold ends by itself once its processes are gone (at most ${minutes(UNKNOWN_CAP_MS)}). Meanwhile /pace allow lets one heavy command through.`
+          if (!(await askRelease($, s.file.sessionId, other.id, at).catch(() => false))) return `Could not ask ${s.project || 'the other session'} to release ${other.phrase} (its request file could not be written).`
+          await journal($, [{ at, action: 'pace-release', name: other.phrase, pid: 0, mem: 0, reason: `asked ${s.project || 'another session'} to release it with /pace release`, result: 'requested' }], true)
+          return `Asked ${s.project || 'the other session'} to release the heavy slot held by ${other.phrase}; it does so at its next check (about ${Math.round(TICK_MS / 1000)} s).`
+        }
+        return `No hold ${id || '(none given)'} found. /pace lists the ids (the first column).`
+      }
       await enqueue(async () => {
         S.mine = S.mine.filter(x => x.id !== c.id)
         await save($)
@@ -1098,6 +1424,257 @@ async function closeOne($: Engine, id: string) {
   return result === 'gone' ? `${f.name} (pid ${f.pid}) had already ended.` : `Not closed: ${result}.`
 }
 
+// ── crash log (0.3, PLAN.md › C1–C3 and dispositions) ───────────────────────────────────────────────────────────
+
+/**
+ * The crash log's working state. Each module incarnation writes only its own file `<sessionId>.<inc>.log` (Q2);
+ * lines logged before the folder is known stay in memory and go out with the first write.
+ */
+const C = {
+  on: true,
+  detail: 'commands' as 'commands' | 'full',
+  cap: 1000,
+  dir: '',
+  path: '',
+  outPath: '',
+  header: null as Header | null,
+  lines: [] as string[],
+  out: [] as string[],
+  isOutDirty: false,
+  runN: 0,
+  isTimerSet: false,
+  chain: Promise.resolve() as Promise<unknown>,
+  fails: 0,
+  /** Writes that failed or timed out since the last good one: shown as one LOGFAIL line (R1, Q1). */
+  gap: 0,
+  /** Files of older incarnations of this same process, seeded and then removed after the first write (Q2, Y1). */
+  seededFrom: [] as string[],
+}
+
+/** One line of the log (nothing here ever enters Claude's context); flushed at most every 2 s, trailing edge. */
+function logLine($: Engine, text: string) {
+  if (!C.on) return
+  C.lines = pushRing(C.lines, lineOf(Date.now(), text), C.cap)
+  if (C.isTimerSet) return
+  C.isTimerSet = true
+  $.clock.after(2_000, () => {
+    C.isTimerSet = false
+    void logWrite($)
+  })
+}
+
+/** Writes the whole file, one write at a time in the log's own chain; a failure never reaches a caller. */
+function logWrite($: Engine): Promise<boolean> {
+    const run = C.chain.then(async () => {
+      if (!C.on || C.path === '' || C.header === null) return false
+      if (C.gap > 0) {
+        C.lines = pushRing(C.lines, lineOf(Date.now(), `LOGFAIL ${C.gap}`), C.cap)
+        C.gap = 0
+      }
+      const header = { ...C.header, pid: S.root?.pid ?? null, created: S.root?.created ?? null }
+      try {
+        await $.fs.write(C.path, render(header, C.lines))
+        if (C.isOutDirty && C.detail === 'full') {
+          await $.fs.write(C.outPath, C.out.join('\n') + '\n')
+          C.isOutDirty = false
+        }
+        C.fails = 0
+        return true
+      } catch {
+        C.gap++
+        if (++C.fails >= 3) {
+          C.on = false
+          $.ui.toast('chaos-guardian: the crash log could not be written three times; it is off for this session')
+        }
+        return false
+      }
+    })
+    C.chain = run.catch(() => undefined)
+    return run.catch(() => false)
+}
+
+/** A RUN line, on disk before the command starts unless the write fails or takes over 2 s (R1, Q1). */
+async function logRun($: Engine, text: string): Promise<number> {
+  const n = ++C.runN
+  if (!C.on) return n
+  C.lines = pushRing(C.lines, lineOf(Date.now(), `RUN ${n} ${text}`), C.cap)
+  let isDone = false
+  const wrote = logWrite($).then(ok => {
+    isDone = true
+    return ok
+  })
+  const ok = await Promise.race([wrote, $.clock.sleep(2_000).then(() => 'late' as const)])
+  if (ok === 'late' && !isDone) C.gap++
+  return n
+}
+
+/** The END line of a call, and its output block with detail "full". */
+function logEnd($: Engine, n: number, command: string, ran: { deny?: unknown; text?: unknown; isError?: unknown; result?: unknown }, secs: number) {
+  if (!C.on) return
+  if (ran.deny !== undefined) return logLine($, `END ${n} refused`)
+  const result = ran.result as { backgroundTaskId?: unknown } | undefined
+  const text = typeof ran.text === 'string' ? ran.text : ''
+  if (typeof result?.backgroundTaskId === 'string') return logLine($, `END ${n} started bg ${result.backgroundTaskId}`)
+  const full = C.detail === 'full' && text !== '' ? ` | ${tailOf(text, 5, 200)}` : ''
+  logLine($, `END ${n} ${exitOf(text, ran.isError === true)} ${secs}s${full}`)
+  if (C.detail === 'full' && text !== '') {
+    const lines = text.split(/\r?\n/).slice(-OUT_LINES).map(l => mask(l))
+    C.out = pushOut(C.out, [`── ${n} ${clip(mask(command), 120)} ──`, ...lines].join('\n'))
+    C.isOutDirty = true
+  }
+}
+
+/** The logs folder for this session's working directory. */
+async function logsDir($: Engine, cwd: string): Promise<string | null> {
+  const base = await folder($)
+  return base === null ? null : `${base}/logs/${slugOf(cwd)}`
+}
+
+/** Liveness of a logged process from one listing (R3); unknown when none could be had. */
+async function aliveCheck($: Engine, at: number): Promise<Alive> {
+  const procs = await procTable($, at).catch(() => null)
+  if (procs === null) return () => 'unknown'
+  return (pid, created) => procs.some(p => p.pid === pid && (created === null || p.created === created))
+}
+
+type Found = { sessionId: string; inc: string; files: string[]; log?: { name: string; mtimeMs: number; size: number }; hasMarker: boolean; header?: Header; last?: string }
+
+/** The log folder as units, one per incarnation, newest first, headers and last lines read (Q7, V4). */
+/** `limit`: how many of the newest logs are read (recovery: SCAN_UNITS; pruning: all, code review r1 #2). */
+async function scanLogs($: Engine, limit: number): Promise<Found[]> {
+  if (C.dir === '' || !(await $.fs.exists(C.dir))) return []
+  const units = new Map<string, Found>()
+  for (const en of await $.fs.list(C.dir)) {
+    const p = parseLogName(en.name)
+    if (p === null) continue
+    const key = `${p.sessionId}.${p.inc}`
+    const u = units.get(key) ?? { sessionId: p.sessionId, inc: p.inc, files: [], hasMarker: false }
+    u.files.push(en.name)
+    if (p.kind === 'log') u.log = { name: en.name, mtimeMs: en.mtimeMs, size: en.size }
+    if (p.kind === 'marker') u.hasMarker = true
+    units.set(key, u)
+  }
+  const withLog = [...units.values()].filter(u => u.log !== undefined).sort((a, b) => b.log!.mtimeMs - a.log!.mtimeMs).slice(0, limit)
+  for (const u of withLog) {
+    try {
+      const head = String(await $.fs.read(`${C.dir}/${u.log!.name}`, { offset: 0, length: 1024 }))
+      u.header = parseHeader(head.split('\n', 1)[0] ?? '') ?? undefined
+      const tail = String(await $.fs.read(`${C.dir}/${u.log!.name}`, { offset: Math.max(0, u.log!.size - 1024), length: 1024 }))
+      const complete = tail.slice(0, tail.lastIndexOf('\n'))
+      u.last = complete.split('\n').pop() ?? ''
+    } catch {
+      u.header = undefined
+    }
+  }
+  // Units without a log (a stray marker or out file) are kept for pruning only.
+  return [...withLog, ...[...units.values()].filter(u => u.log === undefined)]
+}
+
+/**
+ * At session start (C3, W2): classify every earlier incarnation; report the newest crash once (a note for Claude, a
+ * marker beside that file); then seed this incarnation from an earlier one of the same live process (a reload, Y1).
+ */
+/**
+ * In session.start, before it returns (code review r1 #1): the log's path and header, and its first write, so the
+ * first command's RUN line already has a file to go to. Recovery and pruning follow in the background.
+ */
+async function crashInit($: Engine, cwd: string, sessionId: string, startedAt: number) {
+  if (!C.on) return
+  const dir = await logsDir($, cwd)
+  if (dir === null) return
+  C.dir = dir
+  C.path = `${dir}/${sessionId}.${S.inc}.log`
+  C.outPath = `${dir}/${sessionId}.${S.inc}.out.log`
+  C.header = { sessionId, inc: S.inc, incarnatedAt: startedAt, pid: null, created: null, cwd }
+  await Promise.race([logWrite($), $.clock.sleep(2_000)]).catch(() => undefined)
+}
+
+async function crashStart($: Engine, cwd: string, sessionId: string, startedAt: number) {
+  if (!C.on || C.dir === '') return
+  const dir = C.dir
+  if (!S.isWindows) await $.process.run(['/bin/chmod', '700', dir.replace(/\/[^/]+$/, ''), dir], { timeoutMs: 5_000 }).catch(() => undefined)
+  const at = await $.clock.now()
+  const units = (await scanLogs($, SCAN_UNITS).catch(() => [] as Found[])).filter(u => !(u.sessionId === sessionId && u.inc === S.inc))
+  const alive = await aliveCheck($, at)
+  const crashed = units
+    // An earlier incarnation of this session without a pid is a reload, not a crash we can tell apart.
+    .filter(u => !(u.sessionId === sessionId && u.header?.pid == null))
+    .filter(u => u.header !== undefined && u.last !== undefined && isCrash(u.header, [u.last], u.hasMarker, u.log!.mtimeMs, at, alive))
+    .sort((a, b) => b.header!.incarnatedAt - a.header!.incarnatedAt)[0]
+  if (crashed !== undefined) {
+    const path = `${dir}/${crashed.log!.name}`
+    const got = parseLog(String(await $.fs.read(path).catch(() => '')))
+    if (got !== null) {
+      const note = recoveryNote({ header: got.header, lines: got.lines, endedAt: crashed.log!.mtimeMs, startedAt, path })
+      await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: note }] } }).catch(() => undefined)
+      await $.fs.write(`${dir}/${crashed.sessionId}.${crashed.inc}.recovered`, JSON.stringify({ v: 1, by: sessionId, at })).catch(() => undefined)
+      if (S.isInteractive) $.ui.toast('chaos-guardian: the last session here crashed; Claude has the log')
+    }
+  }
+  // A reload of this same process: continue its log (Y1). A new process starts an empty body.
+  const root = S.root
+  const same = root === null ? [] : units.filter(u => u.sessionId === sessionId && u.header?.pid === root.pid && u.header?.created === root.created)
+  const newest = same.sort((a, b) => b.header!.incarnatedAt - a.header!.incarnatedAt)[0]
+  if (newest !== undefined) {
+    const got = parseLog(String(await $.fs.read(`${dir}/${newest.log!.name}`).catch(() => '')))
+    if (got !== null) {
+      // Older lines first, their ids tagged; this incarnation's numbering is untouched (code review r2 #1).
+      C.lines = [...tagRuns(got.lines, got.header.inc), ...C.lines].slice(-C.cap)
+      // Its output file (detail "full") comes along before it goes (code review r4 #1).
+      const outName = newest.files.find(f => f.endsWith('.out.log'))
+      const oldOut = outName === undefined ? '' : String(await $.fs.read(`${dir}/${outName}`).catch(() => '')).trimEnd()
+      if (oldOut !== '') {
+        C.out = [oldOut, ...C.out]
+        C.isOutDirty = true
+      }
+      // Only the copied unit goes; any other incarnation is left to normal pruning (code review r3 #1). An output
+      // file that could not be read stays for normal pruning too.
+      C.seededFrom = newest.files.filter(f => f !== outName || (oldOut !== '' && C.detail === 'full'))
+    }
+  }
+  // The seeded files go only once their lines are safely in this incarnation's file.
+  if (!(await logWrite($))) C.seededFrom = []
+  await prune($).catch(() => undefined)
+}
+
+/** After recovery (C2, Q7): removes old units beyond the newest 10 and the seeded files, in one process. */
+async function prune($: Engine) {
+  const at = await $.clock.now()
+  const units = await scanLogs($, Number.MAX_SAFE_INTEGER)
+  const alive = await aliveCheck($, at)
+  const seeded = new Set(C.seededFrom)
+  const own = `${C.header?.sessionId}.${S.inc}`
+  const list: Unit[] = units
+    .filter(u => `${u.sessionId}.${u.inc}` !== own && !u.files.some(f => seeded.has(f)))
+    .map(u => ({
+      sessionId: u.sessionId, inc: u.inc, files: u.files, incarnatedAt: u.header?.incarnatedAt ?? u.log?.mtimeMs ?? 0,
+      isLive: u.header?.pid != null && alive(u.header.pid, u.header.created ?? null) !== false,
+      isUnrecoveredCrash: u.header !== undefined && u.last !== undefined && !u.hasMarker && !isClean([u.last]),
+    }))
+  const names = [...pruneNames(list, at), ...C.seededFrom].filter(n => LOG_NAME.test(n) && n !== `${own}.log` && n !== `${own}.out.log`)
+  if (names.length === 0) return
+  const paths = names.map(n => `${C.dir}/${n}`)
+  // Paths go as arguments (each name checked against LOG_NAME, and the script checks again); ~60 at most.
+  await $.process.run(S.isWindows ? [...argv('rm-files.ps1'), ...paths] : ['/bin/rm', '-f', '--', ...paths], { timeoutMs: 20_000 })
+  C.seededFrom = []
+}
+
+const MOUSE_HELP = (root: string, isWindows: boolean) => [
+  'If the terminal fills with junk text like [<35;80;20M, the terminal still has mouse reporting on: a Claude session',
+  'in fullscreen mode turned it on and ended (or froze) without turning it off. Every mouse move then types codes.',
+  '',
+  '1. Move the mouse off the terminal window first (stops the flood).',
+  '2. In that tab, run:',
+  isWindows ? `   powershell -NoProfile -File "${root}/sampler/mouse-off.ps1"` : `   sh "${root}/sampler/mouse-off.sh"`,
+  '   or, with no file:',
+  isWindows
+    ? '   Write-Host -NoNewline "`e[?1000l`e[?1002l`e[?1003l`e[?1006l`e[?1015l`e[?1049l`e[?25h"'
+    : "   printf '\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1015l\\033[?1049l\\033[?25h'",
+  '3. Still garbled: type reset (macOS/Linux) or close the tab.',
+  '',
+  'It happens most when the computer runs out of memory: see the commit figure on the band and /pace.',
+].join('\n')
+
 // ── hooks ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
 export const register: Register = (on, options) => {
@@ -1121,7 +1698,16 @@ export const register: Register = (on, options) => {
     pacingCpu: Math.min(100, Math.max(50, Number(options.pacingCpu ?? 85) || 85)),
     backgroundHoldMs: Math.min(120, Math.max(5, Number(options.backgroundHoldMinutes ?? 60) || 60)) * 60_000,
   }
+  S.resumeWhenFree = options.resumeWhenFree !== false
   S.heavyList = parseHeavyList(typeof options.heavyCommands === 'string' && options.heavyCommands.trim() ? options.heavyCommands : DEFAULT_HEAVY)
+  // 0.3: memory guard (C6–C8) and the crash log (C1).
+  S.commitLimit = Math.min(95, Math.max(50, Math.round(Number(options.pacingCommit ?? 80) || 80)))
+  S.commitWarn = Math.min(99, Math.max(60, S.commitLimit, Math.round(Number(options.commitWarn ?? 90) || 90)))
+  const cap = Math.round(Number(options.nodeMemoryCapMB ?? 0) || 0)
+  S.nodeCapMB = cap <= 0 ? 0 : Math.min(65_536, Math.max(1024, cap))
+  C.on = options.crashLog !== false
+  C.detail = options.crashLogDetail === 'full' ? 'full' : 'commands'
+  C.cap = Math.min(1000, Math.max(250, Math.round(Number(options.crashLogLines ?? 1000) || 1000)))
 
   on('session.start', async ($, e, next) => {
     const result = await next(e)
@@ -1133,16 +1719,24 @@ export const register: Register = (on, options) => {
     S.inc = `${at.toString(36)}${Math.floor(Math.random() * 36 ** 4).toString(36)}`
     S.readyAt = at + 2_000
     await update($, writerAtom, () => S.inc)
-    if (!e.isInteractive && !S.pacing) return result
     const sessionId = await $.session.id()
-    S.record = { v: 1, sessionId, name: baseName(e.cwd), cwd: e.cwd, rootPid: null, rootCreated: null, startedAt: at, heartbeatAt: at, tree: [], load: null }
+    await crashInit($, e.cwd, sessionId, at).catch(() => undefined)
+    if (!e.isInteractive && !S.pacing) {
+      // A headless session without pacing still keeps its crash log.
+      void (async () => {
+        await discoverRoot($).catch(() => undefined)
+        await crashStart($, e.cwd, sessionId, at)
+      })().catch(() => undefined)
+      return result
+    }
+    S.record = { v: 1, sessionId, name: baseName(e.cwd), cwd: e.cwd, rootPid: null, rootCreated: null, startedAt: at, heartbeatAt: at, tree: [], load: null, busy: false, busyAt: at }
     if (e.isInteractive) {
       for (const name of ['load', 'guardian', 'pace']) {
         await $.command.register(
           name === 'load'
             ? { name: 'load', description: 'chaos-guardian: CPU and memory of every open Claude Code session' }
             : name === 'guardian'
-              ? { name: 'guardian', description: 'chaos-guardian: idle processes in this session and recent closes', argumentHint: '[close <id>]' }
+              ? { name: 'guardian', description: 'chaos-guardian: idle processes in this session and recent closes', argumentHint: '[close <id>|mouse]' }
               : { name: 'pace', description: 'chaos-guardian: who holds the heavy slot; let one heavy command through', argumentHint: '[allow|off|on|release <id>]' },
         )
       }
@@ -1154,9 +1748,14 @@ export const register: Register = (on, options) => {
     if (e.isInteractive) {
       await discoverRoot($)
       startKeeper($)
+      // The crash log (C3): recovery and pruning in the background, so start is not held up by a folder scan.
+      void crashStart($, e.cwd, sessionId, at).catch(() => undefined)
     } else {
       // A headless session paces only; its root is looked for in the background (background claims need it).
-      void discoverRoot($).catch(() => undefined)
+      void (async () => {
+        await discoverRoot($).catch(() => undefined)
+        await crashStart($, e.cwd, sessionId, at)
+      })().catch(() => undefined)
     }
     $.clock.after(1_000, () => safeTick($))
     $.clock.every(TICK_MS, () => safeTick($))
@@ -1164,6 +1763,11 @@ export const register: Register = (on, options) => {
   })
 
   on('session.end', async ($, e, next) => {
+    // A clean end (C1): the log is written once more, awaited, ending in CLEAN-END. /clear keeps the session.
+    if (e.reason !== 'clear' && C.on && C.path !== '') {
+      C.lines = pushRing(C.lines, lineOf(Date.now(), `CLEAN-END ${e.reason ?? 'exit'}`), C.cap)
+      await Promise.race([logWrite($), $.clock.sleep(2_000)]).catch(() => undefined)
+    }
     if (S.record !== null && e.reason !== 'clear') {
       S.record = { ...S.record, endedAt: await $.clock.now() }
       await writeSlot($).catch(() => undefined)
@@ -1191,12 +1795,35 @@ export const register: Register = (on, options) => {
       }
       return ran
     }
+    if (tool === 'Write' || tool === 'Edit' || tool === 'NotebookEdit') {
+      const ran = await next(e)
+      const p = e as unknown as { file_path?: unknown; notebook_path?: unknown }
+      const path = typeof p.file_path === 'string' ? p.file_path : typeof p.notebook_path === 'string' ? p.notebook_path : '?'
+      logLine($, `EDIT ${tool} ${clip(path, 160)} ${ran.deny !== undefined ? 'refused' : ran.isError === true ? 'error' : 'ok'}`)
+      return ran
+    }
     if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return next(e)
-    if (!S.pacing || S.isPaceOff || S.record === null) return next(e)
-    const input = e as unknown as { command?: unknown; timeout?: unknown }
+    const input = e as unknown as { command?: unknown; timeout?: unknown; run_in_background?: unknown }
     const command = typeof input.command === 'string' ? input.command : ''
-    const phrase = heavyPhrase(command, (e.tool === 'Bash' ? 'bash' : 'powershell') as Shell, S.heavyList)
-    if (phrase === null) return next(e)
+    const shell = (e.tool === 'Bash' ? 'bash' : 'powershell') as Shell
+    const who = typeof e.agentId === 'string' ? ` [agent ${e.agentId.slice(0, 8)}]` : ''
+    const bg = input.run_in_background === true ? ' [bg]' : ''
+    /** RUN on disk before the command starts (C1), END after; a log failure never touches the call. */
+    const logged = async (sent: typeof e, capNote = '') => {
+      const n = await logRun($, `${e.tool}${who}${bg}${capNote} ${command}`).catch(() => 0)
+      const t0 = Date.now()
+      try {
+        const ran = await next(sent)
+        logEnd($, n, command, ran, Math.round((Date.now() - t0) / 1000))
+        return ran
+      } catch (err) {
+        logLine($, `END ${n} failed`)
+        throw err
+      }
+    }
+    if (!S.pacing || S.isPaceOff || S.record === null) return logged(e)
+    const phrase = heavyPhrase(command, shell, S.heavyList)
+    if (phrase === null) return logged(e)
     const agent = typeof e.agentId === 'string' ? e.agentId : null
     const timeout = typeof input.timeout === 'number' && input.timeout > 0 ? input.timeout : FG_DEFAULT_TIMEOUT_MS
     // A failure before the command runs refuses it, as a storage failure does (O3; code review r1 #2): heavy work
@@ -1205,19 +1832,24 @@ export const register: Register = (on, options) => {
       (): Admission => ({ deny: `chaos-guardian pacing: ${phrase} was not started: pacing failed to check the heavy slot. Carry on with other work and try again later; the user can type /pace allow or /pace off.` }),
     )
     if ('deny' in got) return { deny: got.deny }
-    if (got.id === '') return next(e)
+    // 0.3 (C8): an opt-in heap cap for heavy Node commands.
+    const capped = S.nodeCapMB > 0 ? capCommand(command, shell, phrase, S.nodeCapMB) : null
+    const sent = capped !== null ? ({ ...e, command: capped } as typeof e) : e
+    const capNote = capped !== null ? ` [node cap ${S.nodeCapMB} MB]` : ''
+    if (got.id === '') return logged(sent, capNote)
     const inc = S.inc
     S.inFlight.add(got.id)
     let ran
     try {
-      ran = await next(e)
+      ran = await logged(sent, capNote)
     } catch (err) {
       finishCall($, got.id, inc, null)
       throw err
     }
-    const result = ran.deny === undefined ? (ran.result as { backgroundTaskId?: unknown } | undefined) : undefined
+    const result = ran.deny === undefined ? (ran.result as { backgroundTaskId?: unknown; backgroundEndsWithFinalResponse?: unknown } | undefined) : undefined
     const taskId = typeof result?.backgroundTaskId === 'string' ? result.backgroundTaskId : null
-    finishCall($, got.id, inc, taskId)
+    // 0.3 (C13 V1): a foreground sub-agent's background shell ends with the agent, and no notification comes.
+    finishCall($, got.id, inc, taskId, agent !== null && result?.backgroundEndsWithFinalResponse === true)
     return ran
   }).catch(($, e, next) =>
     // Once the command ran, next(e) replays what that call settled to (nothing runs twice). A failure before it ran
@@ -1227,9 +1859,48 @@ export const register: Register = (on, options) => {
       : { deny: 'chaos-guardian pacing failed to check this command, so it was not started. Try again later; the user can type /pace off.' },
   )
 
+  // 0.3 (C13 K1): whether the main loop is in a turn, for the record other sessions read (an idle waiter does not
+  // block the line, and an idle session can be woken when its slot frees). A sub-agent's end releases its claims.
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId == null) await setBusy($, true)
+    return next(e)
+  })
+
+  // An aborted turn ends here too (the engine: "a hook that heard a turn's start hears its end after it, an aborted
+  // run's too"); idle is recorded even when a later hook fails (code review r1 #1).
+  on('turn.complete', async ($, e, next) => {
+    try {
+      return await next(e)
+    } finally {
+      if (e.agentId == null) {
+        logLine($, `TURN-END${e.isAborted ? ' aborted' : ''}`)
+        await setBusy($, false)
+        wakeIfOffered($)
+      } else if (S.pacing) agentEnded($, e.agentId)
+    }
+  })
+
+  on('classic.SubagentStop', async ($, e, next) => {
+    const result = await next(e)
+    if (S.pacing && typeof e.agent_id === 'string') agentEnded($, e.agent_id)
+    return result
+  })
+
+  // The main loop's Stop lists every background task still running in the session (S5): claims missing from it end.
+  on('classic.Stop', async ($, e, next) => {
+    // The list's time is when it reached this hook, not when the queued release runs (code review r1 #2).
+    const stopAt = await $.clock.now()
+    const result = await next(e)
+    if (S.pacing) stopListed($, e.background_tasks as StopTask[] | undefined, stopAt)
+    return result
+  })
+
   // A background task's notification: the claims of the tasks it reports finished end (D3).
   on('prompt.submit', async ($, e, next) => {
     if (e.origin?.kind === 'task-notification' && S.pacing) releaseTasks($, finishedTasks(e.text))
+    // PROMPT is a marker only; its first 80 characters with detail "full" (R6).
+    const kind = e.origin?.kind ?? 'user'
+    logLine($, `PROMPT ${kind}${C.detail === 'full' && typeof e.text === 'string' ? ` ${clip(e.text, 80)}` : ''}`)
     return next(e)
   })
 
@@ -1238,6 +1909,7 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'load' }, async $ => ({ text: await loadReport($) }))
 
   on('command.run', { command: 'guardian' }, async ($, e) => {
+    if (e.args.trim() === 'mouse') return { text: MOUSE_HELP($.plugin.root, S.isWindows) }
     const m = e.args.trim().match(/^close\s+(\S+)$/)
     return { text: m ? await closeOne($, m[1] ?? '') : await guardianReport($) }
   })
@@ -1248,12 +1920,13 @@ export const register: Register = (on, options) => {
     const load = await read($, loadAtom)
     const average = await read($, averageAtom)
     const machine = await read($, machineAtom)
+    const commit = await read($, commitAtom)
     const alert = await read($, alertAtom)
     const flags = await read($, flagsAtom)
     const others = await read($, othersAtom)
     const { Box, Text } = $.ui.resolve(e)
     const rows: { text: string; warn: boolean }[] = []
-    if (root !== 'pending') rows.push({ text: bandText({ load, average, machine, showIo: S.showIo, isRootKnown: root === 'found' }), warn: false })
+    if (root !== 'pending') rows.push({ text: bandText({ load, average, machine, commit, showIo: S.showIo, isRootKnown: root === 'found' }), warn: false })
     if (alert) {
       const heavy = others.filter(o => o.load?.cpu != null).sort((a, b) => (b.load!.cpu ?? 0) - (a.load!.cpu ?? 0)).slice(0, 2)
       const names = heavy.map(o => `${o.name} ${pct(o.load!.cpu)}`).join(', ')

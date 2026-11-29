@@ -75,6 +75,12 @@ export type Slot = {
   tree: string[]
   /** Its share of the machine at the last snapshot it read. */
   load: Load | null
+  /**
+   * 0.3 (C13 K1): whether the session's main loop is in a turn, and since when that has been so. Absent in older
+   * records: read as busy.
+   */
+  busy?: boolean
+  busyAt?: number
 }
 
 export type Load = {
@@ -124,6 +130,17 @@ export type Claim = {
   since?: number | null
   /** Let through by /pace allow. */
   allowed?: boolean
+  /**
+   * bg (0.3, C13 Q4): made by a sub-agent whose Bash result said `backgroundEndsWithFinalResponse`: the task ends
+   * when that agent finishes, so the agent's end releases it.
+   */
+  endsWithAgent?: boolean
+  /** wait (0.3, C13 R10/W3): the offer of a free slot to this ticket, saved before any wake-up is sent. */
+  offerId?: string
+  /** `sending`: saved before the wake-up prompt is submitted; `sent`: submitted; `quiet`: told at the next request. */
+  offer?: 'sending' | 'sent' | 'quiet'
+  /** When the offer was made; any offer ends OFFER_MS after it. */
+  offerAt?: number | null
 }
 
 /** `heavy/slot-NN.json`: every claim of the session holding slot NN; `gen` rises on each takeover. */
@@ -132,7 +149,7 @@ export type HeavyFile = { v: 1; sessionId: string; gen: number; claims: Claim[] 
 /** A request from an older module incarnation to the current writer (it may not write itself). */
 export type PaceSignal =
   | { kind: 'release'; id: string }
-  | { kind: 'convert'; id: string; taskId: string | null; at: number }
+  | { kind: 'convert'; id: string; taskId: string | null; at: number; endsWithAgent?: boolean }
 
 /** What the band shows about pacing. */
 export type PaceNote = { text: string; at: number; until: number }
@@ -153,6 +170,10 @@ declare module 'claude-code' {
       signals: PaceSignal[]
       /** Pacing rows for the band (a refusal, a free slot, a storage problem). */
       pace: PaceNote[]
+      /** 0.3 (C13 W1): this session's sub-agents that have ended: 24 h, at most 200. */
+      endedAgents: { id: string; at: number }[]
+      /** 0.3 (C5): the computer's commit share for the band; approx on macOS. */
+      commit: { pct: number; approx: boolean } | null
     }
   }
 }

@@ -303,6 +303,12 @@ export const EARLY_EMPTY_MS = 90_000
 export const FG_DEFAULT_TIMEOUT_MS = 120_000
 export const FG_MAX_TIMEOUT_MS = 600_000
 export const FG_SLACK_MS = 60_000 + 2 * TICK_MS
+/** 0.3 (C13 W3): any offer of a free slot ends this long after it was made. */
+export const OFFER_MS = 3 * 60_000
+/** 0.3 (C13 R7): a waiting ticket whose session has been idle this long no longer blocks others' admission. */
+export const IDLE_WAITER_MS = 2 * 60_000
+/** 0.3 (C13 Q4): a claim converted this close to a Stop may be missing from its list; it is not released by it. */
+export const STOP_MARGIN_MS = 2_000
 
 export type PaceConfig = { heavySlots: number; pacingCpu: number; backgroundHoldMs: number }
 
@@ -316,6 +322,8 @@ export type SeenFile = {
   isOwnerLive: boolean
   /** The owner's project name, for refusal texts. */
   project: string
+  /** 0.3 (C13 K1): since when the owner's main loop has been idle; null while busy or not known (older records). */
+  ownerIdleSince?: number | null
 }
 
 /** Process liveness from a fresh process table: 'alive' | 'dead', or 'unknown' with no fresh table. */
@@ -342,6 +350,10 @@ function asClaim(v: unknown, at: number): Claim | null {
     if (x !== undefined && x !== null && !isTime(x, at)) return null
   }
   if (c.allowed !== undefined && typeof c.allowed !== 'boolean') return null
+  if (c.endsWithAgent !== undefined && typeof c.endsWithAgent !== 'boolean') return null
+  if (c.offerId !== undefined && (typeof c.offerId !== 'string' || !ID.test(c.offerId))) return null
+  if (c.offer !== undefined && c.offer !== 'sending' && c.offer !== 'sent' && c.offer !== 'quiet') return null
+  if (c.offerAt !== undefined && c.offerAt !== null && !isTime(c.offerAt, at)) return null
   return c
 }
 
@@ -365,13 +377,16 @@ export function holds(c: Claim, isOwnerLive: boolean, at: number, cfg: PaceConfi
   if (c.kind === 'wait') return false
   if (c.kind === 'fg') {
     if (at <= c.deadline) return true
-    // A live owner always removes or converts its claims: one past its deadline is of unknown liveness (O2).
-    return isOwnerLive && at <= c.deadline + cfg.backgroundHoldMs
+    // A live owner always removes or converts its claims: one past its deadline is of unknown liveness (O2). 0.3
+    // (C13 Q3): it is not expired on time while the owner lives; evidence or the person releases it.
+    return isOwnerLive
   }
   // Background. The owner keeps it current while it lives; it can still be wrong for a tick, so readers check too.
+  // 0.3 (C13 Q3): a live owner's claim of unknown liveness holds until evidence (its Stop list, its agent's end, its
+  // processes gone) or the person releases it; a time-out could let a long build overlap a new heavy command.
+  if (isOwnerLive) return true
   const unknownHold = (since: number) => at <= since + Math.min(cfg.backgroundHoldMs, UNKNOWN_CAP_MS)
   if (c.unknownSince !== undefined && c.unknownSince !== null) return unknownHold(c.unknownSince)
-  if (isOwnerLive) return true
   const keys = c.keys ?? []
   if (keys.length === 0) return unknownHold(c.convertedAt ?? c.claimAt)
   const state = check(keys)
@@ -383,11 +398,22 @@ export function holds(c: Claim, isOwnerLive: boolean, at: number, cfg: PaceConfi
   return os === 'macos' ? at <= (c.seenAliveAt ?? c.convertedAt ?? c.claimAt) + UNKNOWN_CAP_MS : false
 }
 
-/** Whether a wait ticket still queues ahead of others (D5, E6). */
-export function waits(c: Claim, isOwnerLive: boolean, at: number): boolean {
+/**
+ * Which line a ticket is read for (0.3, C13 R7): `admission` decides whether a newcomer must queue, so a ticket whose
+ * session has been idle for IDLE_WAITER_MS does not block it; `offer` decides whom the free slot is offered to and
+ * who is woken, so it keeps idle tickets (waking them is the point).
+ */
+export type LineView = 'admission' | 'offer'
+
+/** Whether a wait ticket still queues ahead of others (D5, E6; 0.3 C13 R7, W3). */
+export function waits(c: Claim, isOwnerLive: boolean, at: number, view: LineView = 'admission', ownerIdleSince: number | null = null): boolean {
   if (c.kind !== 'wait' || !isOwnerLive) return false
+  // An offer of the slot (0.3) reserves it for OFFER_MS from when it was made, whatever its state; then the ticket
+  // is done and the next waiter is offered.
+  if (c.offerAt !== undefined && c.offerAt !== null) return at - c.offerAt <= OFFER_MS
   if (c.notifiedAt !== undefined && c.notifiedAt !== null) return at - c.notifiedAt <= RESERVATION_MS
-  return at <= c.deadline
+  if (at > c.deadline) return false
+  return view === 'offer' || ownerIdleSince === null || at - ownerIdleSince <= IDLE_WAITER_MS
 }
 
 export type Holder = { sessionId: string; mine: boolean; project: string; claim: Claim | null; weight: number }
@@ -408,12 +434,12 @@ export function holders(files: SeenFile[], me: string, at: number, cfg: PaceConf
   return out
 }
 
-/** Live wait tickets of other sessions, and of other agents of this one, oldest first. */
-export function waiters(files: SeenFile[], at: number): { sessionId: string; project: string; claim: Claim }[] {
+/** Live wait tickets of other sessions, and of other agents of this one, oldest first, for one view of the line. */
+export function waiters(files: SeenFile[], at: number, view: LineView = 'admission'): { sessionId: string; project: string; claim: Claim }[] {
   const out: { sessionId: string; project: string; claim: Claim }[] = []
   for (const s of files) {
     if (s.file === 'unreadable') continue
-    for (const c of s.file.claims) if (waits(c, s.isOwnerLive, at)) out.push({ sessionId: s.file.sessionId, project: s.project, claim: c })
+    for (const c of s.file.claims) if (waits(c, s.isOwnerLive, at, view, s.ownerIdleSince ?? null)) out.push({ sessionId: s.file.sessionId, project: s.project, claim: c })
   }
   return out.sort((a, b) => (a.claim.since ?? a.claim.claimAt) - (b.claim.since ?? b.claim.claimAt) || a.sessionId.localeCompare(b.sessionId) || a.claim.id.localeCompare(b.claim.id))
 }
@@ -456,9 +482,15 @@ export function holderText(h: Holder, at: number): string {
 
 export const DONT_POLL = 'Do not retry now, and do not sleep or poll for it. Carry on with work that needs no heavy command; chaos-guardian will add a note here when the slot is free for you. If nothing else is left, end your turn and tell the user you are waiting for the heavy slot.'
 
-export function refusalText(phrase: string, reason: string, heavySlots: number): string {
+/** 0.3 (C13 K7): with resumeWhenFree on, an idle main loop is started again when the slot is offered to it. */
+export const RESUMES = ' If you end your turn, this session is resumed automatically when the slot is free.'
+
+/** The text after a refusal: never poll; with `resumes`, it also says the session will be woken (K7). */
+export const dontPoll = (resumes: boolean) => DONT_POLL + (resumes ? RESUMES : '')
+
+export function refusalText(phrase: string, reason: string, heavySlots: number, resumes = false): string {
   const limit = heavySlots === 1 ? 'only 1 heavy command runs at a time on this computer' : `only ${heavySlots} heavy commands run at once on this computer`
-  return `chaos-guardian pacing: ${phrase} was not started. ${reason}, and ${limit}. You can also run a smaller part (one test file) later. If it cannot wait, tell the user; they can type /pace allow to let your next heavy command through. ${DONT_POLL}`
+  return `chaos-guardian pacing: ${phrase} was not started. ${reason}, and ${limit}. You can also run a smaller part (one test file) later. If it cannot wait, tell the user; they can type /pace allow to let your next heavy command through. ${dontPoll(resumes)}`
 }
 
 // ── background processes (D3, E3, G3, H2) ───────────────────────────────────────────────────────────────────────
@@ -541,7 +573,10 @@ export function trackKeys(keys: readonly string[], procs: Proc[]): { keys: strin
  */
 export function updateBackground(c: Claim, procs: Proc[] | null, at: number, cfg: PaceConfig, os: 'windows' | 'macos'): Claim | null {
   if (c.kind !== 'bg') return c
-  const unknown = (since: number) => (at <= since + Math.min(cfg.backgroundHoldMs, UNKNOWN_CAP_MS) ? { ...c, unknownSince: since } : null)
+  // The owner runs this, so the owner is live: unknown liveness is kept, never timed out (0.3, C13 Q3). Evidence
+  // releases it: the processes seen and then gone (below), the Stop list, the agent's end, or /pace release.
+  void cfg
+  const unknown = (since: number): Claim => ({ ...c, unknownSince: since })
   // The check failed: liveness is unknown from now (a later check that sees it alive clears this).
   if (procs === null) return unknown(c.unknownSince ?? at)
   const keys = c.keys ?? []
@@ -552,6 +587,55 @@ export function updateBackground(c: Claim, procs: Proc[] | null, at: number, cfg
   const isEarly = at - (c.convertedAt ?? c.claimAt) <= EARLY_EMPTY_MS
   if (os === 'windows' && !isEarly) return null
   return unknown(at)
+}
+
+// ── evidence a background claim is over (0.3, C13 Q4, V1) ───────────────────────────────────────────────────────
+
+/** One entry of a Stop hook's `background_tasks` (the engine's BackgroundTaskSummary), as far as pacing reads it. */
+export type StopTask = { id: string; type: string; status: string; command?: string }
+
+const isRunning = (t: StopTask) => /^(running|pending)$/i.test(t.status)
+
+/**
+ * The background claims a main-loop Stop's `background_tasks` list proves over (Q4). The list is session-wide (S5),
+ * so a claim whose task is not running in it has ended. A claim with no task id (an expired foreground call) ends when
+ * no running shell's command contains its phrase. Claims converted within STOP_MARGIN_MS of the Stop may be newer
+ * than the list and are kept. A missing list (an older engine) proves nothing.
+ */
+export function overByStopList(claims: readonly Claim[], tasks: readonly StopTask[] | undefined, stopAt: number): string[] {
+  if (!Array.isArray(tasks)) return []
+  const running = tasks.filter(isRunning)
+  const ids = new Set(running.map(t => t.id))
+  const out: string[] = []
+  for (const c of claims) {
+    if (c.kind !== 'bg' || (c.convertedAt ?? c.claimAt) > stopAt - STOP_MARGIN_MS) continue
+    const isOver = c.taskId !== undefined
+      ? !ids.has(c.taskId)
+      : !running.some(t => t.type === 'shell' && typeof t.command === 'string' && t.command.includes(c.phrase))
+    if (isOver) out.push(c.id)
+  }
+  return out
+}
+
+/** Background claims that end with their sub-agent (`endsWithAgent`) whose agent has ended (V1, W1). */
+export function overByAgentEnd(claims: readonly Claim[], endedAgents: ReadonlySet<string>): string[] {
+  return claims.filter(c => c.kind === 'bg' && c.endsWithAgent === true && c.agent !== null && endedAgents.has(c.agent)).map(c => c.id)
+}
+
+/** A claim no evidence can settle on its own: background, liveness unknown, no processes seen (K8). */
+export const isGhost = (c: Claim) => c.kind === 'bg' && c.unknownSince != null && (c.keys ?? []).length === 0
+
+/**
+ * Whether the line looks stuck (K8): something holds the slot, every holder is a ghost, and every waiter's session is
+ * idle. Reported by /pace with the way out; never acted on by itself.
+ */
+export function isStandstill(hs: readonly Holder[], line: readonly { claim: Claim }[], files: readonly SeenFile[], at: number): boolean {
+  if (hs.length === 0 || line.length === 0 || !hs.every(h => h.claim !== null && isGhost(h.claim))) return false
+  const idleOf = new Map(files.flatMap(s => (s.file === 'unreadable' ? [] : s.file.claims.map(c => [c.id, s.ownerIdleSince ?? null] as const))))
+  return line.every(w => {
+    const since = idleOf.get(w.claim.id) ?? null
+    return since !== null && at - since > IDLE_WAITER_MS
+  })
 }
 
 // ── task signals (D3, E4) ───────────────────────────────────────────────────────────────────────────────────────

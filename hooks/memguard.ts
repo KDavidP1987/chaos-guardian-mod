@@ -1,0 +1,112 @@
+// chaos-guardian 0.3: commit memory, the commit gate, the early warning and the Node memory cap.
+// Pure functions only; register.tsx runs the scripts and keeps the state (PLAN.md › C5–C8, R11, R12).
+
+/** How far below a limit commit must fall before a held wait clears or a warning re-arms (C6, C7). */
+export const COMMIT_HYSTERESIS = 5
+/** A commit reading older than this is no reading (R11). */
+export const COMMIT_STALE_MS = 60_000
+
+const DECIMAL = /^\d{1,20}$/
+
+/** Windows FILETIME ticks (100 ns since 1601) to epoch ms; null when not a decimal string. */
+export function filetimeMs(t: unknown): number | null {
+  if (typeof t !== 'string' || !DECIMAL.test(t)) return null
+  return Math.round(Number(BigInt(t) / 10_000n) - 11_644_473_600_000)
+}
+
+/**
+ * Committed share of the commit limit (RAM + page file) in percent, or null when the counters cannot be trusted
+ * (R11): both decimal strings, a limit above zero, committed no more than twice the limit; clamped to 0–100.
+ */
+export function commitPct(committed: unknown, limit: unknown): number | null {
+  if (typeof committed !== 'string' || typeof limit !== 'string' || !DECIMAL.test(committed) || !DECIMAL.test(limit)) return null
+  const c = BigInt(committed)
+  const l = BigInt(limit)
+  if (l <= 0n || c > 2n * l) return null
+  // Basis points in BigInt first, so 20-digit counters keep their precision.
+  const bp = Number((c * 10_000n) / l) / 100
+  return Math.min(100, Math.max(0, bp))
+}
+
+/** The commit share from a keeper reading, null when absent (older keepers), invalid, or stale by its own time. */
+export function keeperCommit(reading: { t: string; cBytes?: string | null; cLimit?: string | null } | null, at: number): number | null {
+  if (reading === null) return null
+  const when = filetimeMs(reading.t)
+  if (when === null || at - when > COMMIT_STALE_MS || when - at > COMMIT_STALE_MS) return null
+  return commitPct(reading.cBytes, reading.cLimit)
+}
+
+/** sampler/mem-now-windows.ps1: one JSON line `{ v: 1, cBytes, cLimit }`. */
+export function parseMemNowWindows(text: string): number | null {
+  try {
+    const o = JSON.parse(text.trim()) as Record<string, unknown>
+    return o.v === 1 ? commitPct(o.cBytes, o.cLimit) : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * sampler/mem-now-macos.sh: `free <percent>` (memory_pressure's system-wide free share) and
+ * `swap <usedMB> <totalMB>`. macOS has no commit limit: the share is 100 − free, and swap above three quarters
+ * full counts as at least `floor` (the gate), so a machine deep in swap is held (C5). Approximate.
+ */
+export function parseMemNowMac(text: string, floor: number): number | null {
+  const free = text.match(/^free\s+(\d+(?:\.\d+)?)\s*$/m)
+  if (!free) return null
+  const f = Number(free[1])
+  if (!Number.isFinite(f) || f < 0 || f > 100) return null
+  let pct = 100 - f
+  const swap = text.match(/^swap\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s*$/m)
+  if (swap) {
+    const used = Number(swap[1])
+    const total = Number(swap[2])
+    if (total > 0 && used / total > 0.75) pct = Math.max(pct, floor)
+  }
+  return Math.min(100, Math.max(0, pct))
+}
+
+/** The commit gate (C6): refuse a heavy command at or above the limit; a missing reading never refuses. */
+export const isCommitHigh = (pct: number | null, limit: number) => pct !== null && pct >= limit
+
+/** A commit wait clears once commit is the hysteresis below the limit (C6). */
+export const isCommitClear = (pct: number | null, limit: number) => pct === null || pct < limit - COMMIT_HYSTERESIS
+
+/**
+ * The early warning (C7): fires once on crossing `warnAt`, re-arms below `warnAt − 5`. Returns whether to warn now
+ * and the new armed state; a missing reading changes nothing.
+ */
+export function warnStep(isArmed: boolean, pct: number | null, warnAt: number): { warn: boolean; armed: boolean } {
+  if (pct === null) return { warn: false, armed: isArmed }
+  if (isArmed && pct >= warnAt) return { warn: true, armed: false }
+  if (!isArmed && pct < warnAt - COMMIT_HYSTERESIS) return { warn: false, armed: true }
+  return { warn: false, armed: isArmed }
+}
+
+/**
+ * Heavy phrases that run Node, which the memory cap applies to (C8). Others (cargo, go, docker…) never; Bun is
+ * left out because it does not read NODE_OPTIONS.
+ */
+const NODE_PHRASE = /^(vitest|jest|mocha|playwright test|stryker|next build|vite build|tsc|webpack|eslint|(npm|pnpm|yarn)( run)? [\w:.-]+)$/
+
+export const isNodePhrase = (phrase: string) => NODE_PHRASE.test(phrase)
+
+const CAPPED = /max[-_]old[-_]space[-_]size/
+
+/**
+ * The command with a Node heap cap of `mb` for every Node process it starts (C8, R12), or null to leave it as it
+ * is: cap off, not a Node phrase, or a cap already in the command.
+ * Bash and PowerShell alike: a statement ahead of the command that sets NODE_OPTIONS (neither tool keeps shell
+ * state between calls, so nothing outlives the call). No wrapper: a `try/finally` would make the restore the last
+ * statement and could turn a failed run into a success (Codex r3 #2). Measured 11-29: with the prefix a failing
+ * `node` still fails exactly as without it. An existing NODE_OPTIONS is kept after the cap; one that already caps
+ * is left alone at run time.
+ */
+export function capCommand(command: string, shell: 'bash' | 'powershell', phrase: string, mb: number): string | null {
+  if (!(mb >= 1024) || !isNodePhrase(phrase) || CAPPED.test(command)) return null
+  const flag = `--max-old-space-size=${Math.round(mb)}`
+  if (shell === 'bash') {
+    return `case "\${NODE_OPTIONS:-}" in *max-old-space-size*|*max_old_space_size*) ;; *) export NODE_OPTIONS="${flag}\${NODE_OPTIONS:+ \$NODE_OPTIONS}" ;; esac; ${command}`
+  }
+  return `if ("$env:NODE_OPTIONS" -notmatch 'max[-_]old[-_]space[-_]size') { $env:NODE_OPTIONS = ("${flag} " + $env:NODE_OPTIONS).Trim() }; ${command}`
+}

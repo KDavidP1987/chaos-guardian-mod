@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0 (2026-11-29)
+
+A crash log, a memory guard, and no more standstills between sessions.
+
+- **Crash log.** Each session keeps the last 1,000 lines (setting) of what it ran on disk: commands with their
+  exit and duration, edits, turn ends, pacing refusals and memory readings, secrets masked. A command's line is on
+  disk before it starts. Nothing enters Claude's context while you work. After a crash, the next session in the
+  same folder gets one short note: when it stopped, what was still running, the last steps and the log's path.
+  Settings **Crash log**, **Crash log detail** (`full` adds prompt starts and output tails), **Crash log lines**.
+- **Memory guard.** The row shows the computer's committed memory (RAM + page file; an estimate on macOS). Heavy
+  commands wait while it is at 80 % or more (**Pacing memory limit**); at 90 % (**Memory warning at**) you get a
+  toast and Claude one note naming the biggest memory users. Optional **Node memory cap** for heavy Node commands.
+- **Fix: sessions were often marked ≈ (approximate) though their job keeper ran.** A process that started while
+  the five-minute listing ran (status-line scripts start every few seconds) had its CPU left unknown, and one such
+  process outside the session's job marked the whole figure approximate. Its CPU is all new, so it now counts.
+  Sub-agents' commands were always counted: they run inside the session's Claude process and its job.
+- **`/guardian mouse`** and `sampler/mouse-off.ps1|.sh`: stop a terminal that types junk when the mouse moves after
+  a full-screen session died.
+- **Fix: sessions could wait on each other forever.** A background shell of a foreground sub-agent ends with the
+  agent and sends no notification, so its hold never ended and every other session waited. Holds now end only on
+  evidence (the task's notification, the session's list of running tasks, the sub-agent's end, its processes gone,
+  or `/pace release <id>` from any session); a waiting session that is idle no longer blocks the line after 2
+  minutes; and an idle session is given a turn when its slot frees (**Resume when the slot is free**, on).
+
 ## 0.2.0 (2026-11-29)
 
 Pacing: heavy commands take turns, so parallel sessions stop overloading the computer.

@@ -25,6 +25,8 @@ export const HISTORY_MS = 60 * 60_000
 export const STALE_SLOT_MS = 3 * 60_000
 export const LEASE_TAKEOVER_MS = 90_000
 export const MCP_WINDOW_MS = 60_000
+/** A process started up to this long after a snapshot's time (while the listing ran) still counts as new in it. */
+export const LISTING_SLACK_MS = 60_000
 
 export const keyOf = (p: { pid: number; created: string }) => `${p.pid}@${p.created}`
 
@@ -228,6 +230,9 @@ export type KeeperReading = {
   /** The computer's raw CPU counters at this reading (0.2.0 keepers); null when absent or unread. */
   mIdle?: string | null
   mStamp?: string | null
+  /** The computer's committed bytes and commit limit (0.3 keepers, C5); null when absent or unread. */
+  cBytes?: string | null
+  cLimit?: string | null
 }
 
 /** A keeper line, `{ error }` when it says why it stopped, or null for anything else. */
@@ -247,7 +252,7 @@ export function parseKeeper(line: string): KeeperReading | { error: string } | n
     const counter = (x: unknown) => (isTicks(x) ? x : null)
     return {
       t: o.t, cpu: o.cpu, active: o.active, members: o.members, ws: o.ws as number, assigned: o.assigned, failed: o.failed, pids: o.pids, unread,
-      mIdle: counter(o.mIdle), mStamp: counter(o.mStamp),
+      mIdle: counter(o.mIdle), mStamp: counter(o.mStamp), cBytes: counter(o.cBytes), cLimit: counter(o.cLimit),
     }
   } catch {
     return null
@@ -358,8 +363,10 @@ export function nextSnapshot(raw: Raw, prev: Snapshot | null, at: number, holder
     const old = before.get(keyOf(p))
     if (!usable) return { ...p }
     if (old === undefined) {
-      // Started since the previous reading: all the CPU time it has used fell inside this interval.
-      if (!(p.createdMs > prev!.at && p.createdMs <= at)) return { ...p }
+      // Started since the previous reading: all the CPU time it has used fell inside this interval. `at` is taken
+      // when the listing starts, so a process started while it ran (often: status-line scripts) comes after `at`;
+      // its CPU is new all the same (measured 11-29: all 35 unknown-CPU processes of one snapshot, ≤ 0.1 s late).
+      if (!(p.createdMs > prev!.at && p.createdMs <= at + LISTING_SLACK_MS)) return { ...p }
       const cpuPct = clamp((p.cpuSec / gapSec / raw.cores) * 100)
       machineFromProcs += cpuPct
       matched++
@@ -501,6 +508,9 @@ export function asSlot(value: unknown, at: number): Slot | null {
   if (hasRoot && (!Number.isInteger(s.rootPid) || (s.rootPid as number) <= 0 || typeof s.rootCreated !== 'string' || !s.rootCreated)) return null
   if (!Array.isArray(s.tree) || s.tree.length > 5000 || !s.tree.every(k => typeof k === 'string' && KEY.test(k))) return null
   if (s.load !== null && !isLoad(s.load, at)) return null
+  // 0.3 (C13 K1): turn state; absent in older records.
+  if (s.busy !== undefined && typeof s.busy !== 'boolean') return null
+  if (s.busyAt !== undefined && !isTime(s.busyAt, at)) return null
   return s
 }
 
@@ -671,6 +681,8 @@ export type BandInput = {
   machine: { cpu: number | null; memPct: number } | null
   showIo: boolean
   isRootKnown: boolean
+  /** 0.3 (C5): the computer's commit share (RAM + page file); `approx` on macOS, which has no commit limit. */
+  commit?: { pct: number; approx: boolean } | null
 }
 
 /** The row above the prompt. */
@@ -687,5 +699,6 @@ export function bandText(b: BandInput) {
   ]
   if (b.showIo) parts.push(`I/O ${rate(b.load.ioRate)}`)
   const machine = b.machine ? ` · computer CPU ${pct(b.machine.cpu)} · mem ${pct(b.machine.memPct)}` : ''
-  return `⚙ this session: ${parts.join(' · ')}${machine}`
+  const commit = b.commit ? ` · commit ${b.commit.approx ? '≈' : ''}${pct(b.commit.pct)}` : ''
+  return `⚙ this session: ${parts.join(' · ')}${machine}${commit}`
 }

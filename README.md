@@ -71,7 +71,7 @@ The row appears on its own about a minute after a session starts.
   measurement itself costs.
 - `/guardian` lists the idle processes started by this session, with a short id for each, and the most recent
   closes. `/guardian close <id>` closes one. It checks again first: if the process has changed or ended, it says
-  so and closes nothing.
+  so and closes nothing. `/guardian mouse` shows how to stop a terminal that types junk when you move the mouse.
 - `/pace` shows who holds the heavy slot and who waits. `/pace allow` lets this session's next heavy command
   through once; `/pace off` and `/pace on` turn pacing off and on for this session; `/pace release <id>` frees a
   hold of this session that you know has ended.
@@ -88,7 +88,14 @@ Settings live in `/config` under chaos-guardian:
 | **Pacing CPU limit (%)** | 85 | A heavy command does not start while the computer's CPU is at or above this, 50 to 100. |
 | **Heavy commands at once** | 1 | Across all sessions on the computer, 1 to 4. |
 | **Heavy commands** | tests, builds, lint, `tsc`, `codex exec`, `git push` | The list that counts as heavy (see *Pacing*). |
-| **Background hold (minutes)** | 60 | How long a background heavy command keeps the slot when chaos-guardian can't tell whether it still runs, 5 to 120. |
+| **Background hold (minutes)** | 60 | How long a background heavy command may stay untracked before you are alerted (it keeps the slot until there is evidence it ended), 5 to 120. |
+| **Resume when the slot is free** | on | An idle session whose heavy command was refused gets a new turn when the slot frees. |
+| **Pacing memory limit (%)** | 80 | A heavy command does not start while committed memory (RAM + page file) is at or above this, 50 to 95. |
+| **Memory warning at (%)** | 90 | You and Claude are warned once per episode at this commit share, 60 to 99. |
+| **Node memory cap (MB)** | 0 (off) | Heavy Node commands get `--max-old-space-size` set to this, 1024 to 65536. |
+| **Crash log** | on | Keeps a log on disk of commands and edits for recovery after a crash (see *Crash log*). |
+| **Crash log detail** | commands | `full` adds the start of each prompt and the end of each command's output. |
+| **Crash log lines** | 1000 | Lines kept per session, 250 to 1000. |
 | **Guardian** | off | Turns on orphan cleanup and the idle-process report. The overload warning is always on. |
 | **Tell Claude about idle processes** | on | With the guardian on, gives the session's Claude a short note when its own processes sit idle. |
 | **Orphan grace (minutes)** | 10 | How long a leftover process must stay before it is closed. |
@@ -110,20 +117,73 @@ A heavy command starts only when all of these hold:
 1. No other heavy command runs anywhere (or fewer than **Heavy commands at once**), in this session or another.
 2. No earlier refused request is waiting for the slot.
 3. The computer's CPU is under the **Pacing CPU limit**. If the CPU can't be read, this check passes.
+4. The computer's committed memory (RAM + page file) is under the **Pacing memory limit**. If it can't be read,
+   this check passes. After a memory refusal, the slot is offered again only once commit is 5 points under.
 
-Otherwise the command is not run and Claude reads why: who holds the slot and for how long, or the CPU figure.
-It is told to go on with other work, not to sleep or retry in a loop. When the slot frees, the first waiting
-session gets a toast, a row above the prompt and a note for its Claude (the note waits for Claude's next turn;
-it never starts one).
+Otherwise the command is not run and Claude reads why: who holds the slot and for how long, or the CPU or memory
+figure. It is told to go on with other work, not to sleep or retry in a loop. When the slot frees, the first
+waiting session gets a toast, a row above the prompt and a note for its Claude. If that session is idle and
+**Resume when the slot is free** is on, the note starts a turn so the work carries on.
 
-- **Background runs keep the slot.** A heavy command run in the background holds the slot until its task ends.
-  chaos-guardian follows its processes. If it loses track of them, it holds the slot for the **Background hold**
-  and then releases it with a notice.
+- **Background runs keep the slot** until there is evidence they ended: the task notification, `GetTask` or
+  `TaskStop`, the session's list of running tasks, the end of the sub-agent that started it, or its processes
+  being gone. A hold untracked for the **Background hold** raises an alert; `/pace release <id>` frees it, from
+  any session.
+- **Memory.** Most freezes on a busy PC come from running out of *commit* memory, not CPU: several test runs at
+  8–14 GB each fill RAM and the page file. The row shows `commit NN%`; at the **Memory warning** level you get a
+  toast and Claude gets one note naming the biggest memory users (it never closes anything). The optional
+  **Node memory cap** sets `NODE_OPTIONS=--max-old-space-size` for heavy Node commands; it caps each Node process
+  (and each worker), not a whole run, and a run that needs more fails with an out-of-memory error instead of
+  freezing the computer.
 - **A crashed session can't block you.** A hold whose session has ended expires; `/pace` shows each hold and its
   age.
 - **You stay in charge.** `/pace allow` lets one command through now; `/pace off` stops pacing in this session.
   It is cooperative: a heavy program started some other way (a terminal of your own) is not paced, but it does
-  count toward the CPU check.
+  count toward the CPU and memory checks. A heavy command hidden inside a script (`./run-all.sh`) is not
+  recognized; add the script's name to **Heavy commands**.
+
+## Crash log
+
+When a terminal or the whole editor dies, the next session should not have to guess where work stopped. Each
+session keeps a short log of what it ran:
+
+```
+14:02:11.384 RUN 41 Bash npx vitest run tests/api
+14:02:58.902 END 41 exit 1 47s
+14:03:05.117 EDIT Edit C:\dev\app\src\api.ts ok
+14:03:09.540 RUN 42 PowerShell [bg] npm run build
+14:03:40.002 MEM commit 91%
+```
+
+- **Where:** `~/.claude/chaos-guardian/logs/<folder>-<hash>/<session>.<n>.log`, one per session (and per reload),
+  the newest 1,000 lines (setting). The ten newest logs per folder are kept; an unreported crash's log for 30 days.
+- **Cost:** the log is kept in memory and the file rewritten at most every 2 seconds, plus once just before each
+  command starts, so a command that was running at a crash is on disk. Nothing goes into Claude's context while
+  you work.
+- **After a crash:** the next session started in the same folder finds a log that did not end cleanly and whose
+  Claude process is gone. Claude gets one short note (at most 1,200 characters, with your next request): when it
+  stopped, what was still running, the last steps and the log's path. You get a toast. Each crash is reported
+  once.
+- **Lines:** `RUN`/`END` (command, exit, seconds; `[bg]` for background, `[agent …]` for sub-agents), `EDIT`
+  (Write/Edit and the path), `PROMPT` (a marker only), `TURN-END`, `PACE` (refusals), `MEM` (commit share),
+  `CLEAN-END`.
+- **Secrets:** tokens, `Authorization` headers, `--password`/`--token` values, `*_KEY=`/`*_TOKEN=`/`*_SECRET=`
+  values and passwords in URLs are replaced with `***` before anything is written. Masking is best effort.
+  **Crash log detail = full** also stores the start of each prompt and the end of each command's output, which
+  can hold secrets the masking misses; leave it at `commands` unless you need it. Turn the log off with
+  **Crash log**.
+
+## If the terminal fills with junk
+
+Text like `[<35;80;20M` appearing as you move the mouse means the terminal still has mouse reporting on: a
+full-screen Claude session turned it on and died (often when the computer ran out of memory) without turning it
+off.
+
+1. Move the mouse off the terminal window.
+2. In that tab run `powershell -NoProfile -File <plugin folder>\sampler\mouse-off.ps1` (Windows) or
+   `sh <plugin folder>/sampler/mouse-off.sh` (macOS). `/guardian mouse` in any session prints these with the
+   real path, and a one-line version that needs no file.
+3. Still garbled: type `reset` (macOS) or close the tab.
 
 ## What the guardian will and won't close
 
@@ -144,9 +204,11 @@ anything it reads looks wrong, it does nothing. Every close is written to `~/.cl
 ## Privacy
 
 Nothing leaves your computer. chaos-guardian makes no model calls and no network requests. The shared files
-hold process ids, program names, start times, CPU and memory figures. Command lines are read only to recognize
-Claude's own processes and are never written to disk. Pacing records only the phrase a command matched
-(`vitest`, `git push`), the project's folder name and times, in `~/.claude/chaos-guardian/heavy/`.
+hold process ids, program names, start times, CPU and memory figures. Process command lines are read only to
+recognize Claude's own processes and are never written to disk. Pacing records only the phrase a command matched
+(`vitest`, `git push`), the project's folder name and times, in `~/.claude/chaos-guardian/heavy/`. The crash log
+(on by default) does store the commands Claude ran and the files it edited, masked, in
+`~/.claude/chaos-guardian/logs/`, readable by your user account only on macOS; see *Crash log*.
 
 ## How it works
 

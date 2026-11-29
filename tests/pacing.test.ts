@@ -2,9 +2,9 @@ import { expect, test } from 'claude-code/testing'
 
 import type { Claim, HeavyFile, Proc } from '../types'
 import {
-  DEFAULT_HEAVY, RESERVATION_MS, keyCreatedMs, UNKNOWN_CAP_MS, asHeavyFile, finishedTasks, heavyPhrase, holders, holds, isTaskOver,
-  newDescendants, parseCpuNowMac, parseCpuNowWindows, parseHeavyList, precheck, rankOf, refusalText, trackKeys,
-  updateBackground, waiters,
+  DEFAULT_HEAVY, OFFER_MS, RESERVATION_MS, keyCreatedMs, UNKNOWN_CAP_MS, asHeavyFile, finishedTasks, heavyPhrase, holders, holds,
+  isStandstill, isTaskOver, newDescendants, overByAgentEnd, overByStopList, parseCpuNowMac, parseCpuNowWindows, parseHeavyList,
+  precheck, rankOf, refusalText, trackKeys, updateBackground, waiters,
 } from '../hooks/pacing'
 import type { KeyCheck, PaceConfig, SeenFile } from '../hooks/pacing'
 import { keeperMachineCpu, keeperStart, parseKeeper } from '../hooks/core'
@@ -113,12 +113,12 @@ test('heavy file validation: a written file reads back; malformed parts refuse i
   expect(asHeavyFile('nope', T0)).toBe(null)
 })
 
-test('holds: foreground until its deadline; past it, held while the owner lives (unknown), up to the hold', () => {
+test('holds: foreground until its deadline; past it, held while the owner lives (unknown), never timed out (0.3 Q3)', () => {
   const c = claim({})
   expect(holds(c, false, T0 + 2 * MIN, CFG, unknown, 'windows')).toBe(true)
   expect(holds(c, false, T0 + 4 * MIN, CFG, unknown, 'windows')).toBe(false)
   expect(holds(c, true, T0 + 4 * MIN, CFG, unknown, 'windows')).toBe(true)
-  expect(holds(c, true, T0 + 3 * MIN + 61 * MIN, CFG, unknown, 'windows')).toBe(false)
+  expect(holds(c, true, T0 + 3 * MIN + 61 * MIN, CFG, unknown, 'windows')).toBe(true)
   expect(holds(claim({ kind: 'wait' }), true, T0, CFG, unknown, 'windows')).toBe(false)
 })
 
@@ -133,10 +133,13 @@ test('holds: background of an ended owner — alive keys hold forever; dead keys
   // No fresh table: unknown, held 4 h from the last time seen alive.
   expect(holds(c, false, T0 + 3 * 60 * MIN, CFG, unknown, 'windows')).toBe(true)
   expect(holds(c, false, T0 + MIN + UNKNOWN_CAP_MS + 1, CFG, unknown, 'windows')).toBe(false)
-  // Unknown liveness recorded by the owner: held from then for the hold.
+  // Unknown liveness recorded by a live owner: held until evidence or the person (0.3 Q3), not for the hold only;
+  // once the owner has ended, the hold counts from then as before.
   const u = { ...c, unknownSince: T0 + 10 * MIN }
   expect(holds(u, true, T0 + 69 * MIN, CFG, () => 'alive', 'windows')).toBe(true)
-  expect(holds(u, true, T0 + 71 * MIN, CFG, () => 'alive', 'windows')).toBe(false)
+  expect(holds(u, true, T0 + 5 * 60 * MIN, CFG, () => 'alive', 'windows')).toBe(true)
+  expect(holds(u, false, T0 + 69 * MIN, CFG, () => 'alive', 'windows')).toBe(true)
+  expect(holds(u, false, T0 + 71 * MIN, CFG, () => 'alive', 'windows')).toBe(false)
 })
 
 test('holders: an unreadable file holds every slot — 15 min with a live owner, 4 h without', () => {
@@ -171,6 +174,87 @@ test('waiters: a notified ticket blocks for 30 s only; a stale owner never block
   expect(waiters([seen(1, fileOf('a', [t]))], T0 + MIN + RESERVATION_MS + 1).length).toBe(0)
   expect(waiters([seen(1, fileOf('a', [{ ...t, notifiedAt: null }]), false)], T0 + MIN).length).toBe(0)
   expect(waiters([seen(1, fileOf('a', [{ ...t, notifiedAt: null }]))], T0 + 16 * MIN).length).toBe(0)
+})
+
+// ── 0.3: no standstill (PLAN.md › C13 and its dispositions) ─────────────────────────────────────────────────────
+
+const idleSeen = (slot: number, file: HeavyFile, idleSince: number | null): SeenFile => ({ ...seen(slot, file), ownerIdleSince: idleSince })
+
+test('line (R7): an idle waiter stops blocking admission after 2 min but is still in the offer view', () => {
+  const t = claim({ id: 'w-1', kind: 'wait', since: T0, deadline: T0 + 15 * MIN, notifiedAt: null })
+  const idle = idleSeen(1, fileOf('a', [t]), T0)
+  expect(waiters([idle], T0 + 2 * MIN, 'admission').length).toBe(1)
+  expect(waiters([idle], T0 + 3 * MIN, 'admission').length).toBe(0)
+  expect(waiters([idle], T0 + 3 * MIN, 'offer').length).toBe(1)
+  // A busy owner (or an older record with no turn state) keeps its place.
+  expect(waiters([idleSeen(1, fileOf('a', [t]), null)], T0 + 10 * MIN, 'admission').length).toBe(1)
+  // A newcomer is not queued behind the idle ticket.
+  expect(precheck([idle], 'me', null, T0 + 3 * MIN, CFG, unknown, 'windows')).toEqual({ ok: true })
+})
+
+test('line (W3): an offer reserves the slot for 3 min from when it was made, in any state, then ends', () => {
+  for (const offer of ['sending', 'sent', 'quiet'] as const) {
+    const t = claim({ id: 'w-1', kind: 'wait', since: T0, deadline: T0 + 15 * MIN, offer, offerId: 'o1', offerAt: T0 + MIN })
+    const f = idleSeen(1, fileOf('a', [t]), T0)
+    expect(waiters([f], T0 + MIN + OFFER_MS, 'admission').length).toBe(1)
+    expect(waiters([f], T0 + MIN + OFFER_MS + 1, 'admission').length).toBe(0)
+    expect(waiters([f], T0 + MIN + OFFER_MS + 1, 'offer').length).toBe(0)
+  }
+})
+
+test('offer fields read back; a bad offer state makes the file unreadable', () => {
+  const f = fileOf('s1', [claim({ kind: 'wait', offer: 'sending', offerId: 'inc1-o3', offerAt: T0, endsWithAgent: false })])
+  expect(asHeavyFile(JSON.parse(JSON.stringify(f)), T0 + MIN)).toEqual(f)
+  expect(asHeavyFile({ ...f, claims: [{ ...f.claims[0], offer: 'maybe' }] }, T0)).toBe(null)
+  expect(asHeavyFile({ ...f, claims: [{ ...f.claims[0], endsWithAgent: 'yes' }] }, T0)).toBe(null)
+})
+
+test('Stop list (Q4): a claim whose task is not running in it is over; running, newer and listless ones are not', () => {
+  const bg = (id: string, over: Partial<Claim>) => claim({ id, kind: 'bg', deadline: 0, convertedAt: T0, unknownSince: T0, keys: [], ...over })
+  const claims = [
+    bg('a-1', { taskId: 'gone1' }),
+    bg('a-2', { taskId: 'run1' }),
+    bg('a-3', { taskId: 'done1' }),
+    bg('a-4', { taskId: 'new1', convertedAt: T0 + 10 * MIN - 1_000 }),
+    bg('a-5', { phrase: 'npm run test' }),
+    bg('a-6', { phrase: 'vitest' }),
+    claim({ id: 'a-7' }),
+  ]
+  const tasks = [
+    { id: 'run1', type: 'shell', status: 'running', command: 'npm run test' },
+    { id: 'done1', type: 'shell', status: 'completed', command: 'x' },
+    { id: 'ag1', type: 'subagent', status: 'running' },
+  ]
+  expect(overByStopList(claims, tasks, T0 + 10 * MIN).sort()).toEqual(['a-1', 'a-3', 'a-6'])
+  // The 11-29 case: the main loop's list is empty after the sub-agent ended with its shell.
+  expect(overByStopList([bg('rs-4', { taskId: 'bcm0ghe1n', agent: 'ab4ad' })], [], T0 + 10 * MIN)).toEqual(['rs-4'])
+  expect(overByStopList(claims, undefined, T0 + 10 * MIN)).toEqual([])
+})
+
+test('agent end (V1): only claims flagged to end with that agent are over', () => {
+  const claims = [
+    claim({ id: 'b-1', kind: 'bg', deadline: 0, agent: 'ag1', endsWithAgent: true }),
+    claim({ id: 'b-2', kind: 'bg', deadline: 0, agent: 'ag1' }),
+    claim({ id: 'b-3', kind: 'bg', deadline: 0, agent: 'ag2', endsWithAgent: true }),
+    claim({ id: 'b-4', kind: 'bg', deadline: 0, agent: null, endsWithAgent: true }),
+  ]
+  expect(overByAgentEnd(claims, new Set(['ag1']))).toEqual(['b-1'])
+  expect(overByAgentEnd(claims, new Set())).toEqual([])
+})
+
+test('standstill (K8): every holder a ghost and every waiter idle; not when a holder is seen or a waiter busy', () => {
+  const ghost = claim({ id: 'g-1', kind: 'bg', deadline: 0, unknownSince: T0, keys: [] })
+  const ticket = claim({ id: 'w-1', kind: 'wait', since: T0, deadline: T0 + 15 * MIN })
+  const at = T0 + 10 * MIN
+  const files = [seen(1, fileOf('owner', [ghost])), idleSeen(2, fileOf('waiter', [ticket]), T0 + MIN)]
+  const hs = holders(files, 'me', at, CFG, unknown, 'windows')
+  const line = waiters(files, at, 'offer')
+  expect(isStandstill(hs, line, files, at)).toBe(true)
+  const busy = [files[0]!, idleSeen(2, fileOf('waiter', [ticket]), null)]
+  expect(isStandstill(hs, waiters(busy, at, 'offer'), busy, at)).toBe(false)
+  const seenRun = [seen(1, fileOf('owner', [{ ...ghost, keys: ['10@1'] }])), files[1]!]
+  expect(isStandstill(holders(seenRun, 'me', at, CFG, unknown, 'windows'), line, seenRun, at)).toBe(false)
+  expect(isStandstill([], line, files, at)).toBe(false)
 })
 
 test('rank: claimAt, then sessionId, then id; unreadable files rank first', () => {
@@ -230,16 +314,17 @@ test('background update: alive → seen; emptied early → unknown; emptied late
   expect(updateBackground(c, [], T0 + 60_000, CFG, 'windows')?.unknownSince).toBe(T0 + 60_000)
   expect(updateBackground(c, [], T0 + 5 * MIN, CFG, 'windows')).toBe(null)
   expect(updateBackground(c, [], T0 + 5 * MIN, CFG, 'macos')?.unknownSince).toBe(T0 + 5 * MIN)
-  // Keys gone after a run longer than the hold: the hold runs from when liveness was lost (H2), not from the claim.
+  // Keys gone after a long run on macOS: unknown from when liveness was lost (H2), and the owner keeps it until
+  // evidence ends it (0.3 Q3: no time-out while the owner lives).
   const long = updateBackground(c, [], T0 + 3 * 60 * MIN, CFG, 'macos')
   expect(long?.unknownSince).toBe(T0 + 3 * 60 * MIN)
   expect(updateBackground(long!, [], T0 + 3 * 60 * MIN + 59 * MIN, CFG, 'macos')).not.toBe(null)
-  expect(updateBackground(long!, [], T0 + 3 * 60 * MIN + 61 * MIN, CFG, 'macos')).toBe(null)
-  // The check failed (no table): liveness unknown from now; repeated failures expire it; a later sighting clears it.
+  expect(updateBackground(long!, [], T0 + 3 * 60 * MIN + 61 * MIN, CFG, 'macos')?.unknownSince).toBe(T0 + 3 * 60 * MIN)
+  // The check failed (no table): liveness unknown from now and kept; a later sighting clears it.
   const failed = updateBackground(c, null, T0 + MIN, CFG, 'windows')
   expect(failed?.unknownSince).toBe(T0 + MIN)
   expect(updateBackground(failed!, null, T0 + 30 * MIN, CFG, 'windows')?.unknownSince).toBe(T0 + MIN)
-  expect(updateBackground(failed!, null, T0 + 62 * MIN, CFG, 'windows')).toBe(null)
+  expect(updateBackground(failed!, null, T0 + 62 * MIN, CFG, 'windows')?.unknownSince).toBe(T0 + MIN)
   expect(updateBackground(failed!, [proc(300, 100, T0)], T0 + 30 * MIN, CFG, 'windows')?.unknownSince).toBe(null)
   // No keys at all: unknown from the conversion.
   expect(updateBackground({ ...c, keys: [] }, [], T0 + MIN, CFG, 'windows')?.unknownSince).toBe(T0)

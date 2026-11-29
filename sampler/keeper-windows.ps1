@@ -159,7 +159,15 @@ while ($true) {
     $mIdle = [string]$m.PercentProcessorTime
     $mStamp = [string]$m.Timestamp_Sys100NS
   } catch { }
-  $line = @{ v = 1; t = [string][DateTime]::UtcNow.ToFileTimeUtc(); cpu = [string]$cpu; active = [int]$active; members = [int]$count; ws = $ws; assigned = $assigned; failed = $failed; pids = @($pids); unread = @($unread); mIdle = $mIdle; mStamp = $mStamp }
+  # Commit (RAM + page file) for the 0.3 commit gate and warning: plain byte counts, ~20 ms (Raw, not Formatted).
+  $cBytes = $null
+  $cLimit = $null
+  try {
+    $mem = Get-CimInstance Win32_PerfRawData_PerfOS_Memory -Property CommittedBytes,CommitLimit
+    $cBytes = [string]$mem.CommittedBytes
+    $cLimit = [string]$mem.CommitLimit
+  } catch { }
+  $line = @{ v = 1; t = [string][DateTime]::UtcNow.ToFileTimeUtc(); cpu = [string]$cpu; active = [int]$active; members = [int]$count; ws = $ws; assigned = $assigned; failed = $failed; pids = @($pids); unread = @($unread); mIdle = $mIdle; mStamp = $mStamp; cBytes = $cBytes; cLimit = $cLimit }
   # A closed pipe (the session is gone) throws here and ends the keeper.
   [Console]::Out.WriteLine(($line | ConvertTo-Json -Compress))
   [Console]::Out.Flush()

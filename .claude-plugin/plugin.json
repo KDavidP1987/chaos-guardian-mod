@@ -1,7 +1,7 @@
 {
   "name": "chaos-guardian",
-  "version": "0.2.0",
-  "description": "See how much CPU and memory each Claude Code session takes, let heavy commands (tests, builds) take turns across sessions so the computer is not overloaded, and, with the opt-in guardian, close processes that ended sessions left behind.",
+  "version": "0.3.0",
+  "description": "See how much CPU and memory each Claude Code session takes, let heavy commands (tests, builds) take turns across sessions so the computer is not overloaded, keep a crash log so the next session knows where work stopped, and, with the opt-in guardian, close processes that ended sessions left behind.",
   "author": { "name": "SkillEra IO, LLC", "url": "https://skillera.io" },
   "license": "MIT",
   "types": "./types/index.d.ts",
@@ -57,8 +57,50 @@
     "backgroundHoldMinutes": {
       "type": "number",
       "title": "Background hold (minutes)",
-      "description": "How long a heavy command in the background keeps the slot when chaos-guardian cannot tell whether it still runs (5 to 120). While its processes are seen running, it keeps the slot.",
+      "description": "When a heavy command in the background has held the slot this long and chaos-guardian cannot tell whether it still runs, you are told and can free it with /pace release (5 to 120). It is never freed on time alone while its session lives; after its session ends, it is freed after this long.",
       "default": 60
+    },
+    "resumeWhenFree": {
+      "type": "boolean",
+      "title": "Resume when the slot is free",
+      "description": "When a heavy command of this session was refused and the slot becomes free while the session is idle, start a turn so the work carries on without you.",
+      "default": true
+    },
+    "pacingCommit": {
+      "type": "number",
+      "title": "Pacing memory limit (%)",
+      "description": "A heavy command also waits while the computer's committed memory (RAM + page file) is at this share or more, 50 to 95. Windows reads the exact figure; macOS an estimate.",
+      "default": 80
+    },
+    "commitWarn": {
+      "type": "number",
+      "title": "Memory warning at (%)",
+      "description": "Warn you, and tell Claude to hold off heavy work, once committed memory reaches this share, 60 to 99 and not below the pacing limit. Once per episode.",
+      "default": 90
+    },
+    "nodeMemoryCapMB": {
+      "type": "number",
+      "title": "Node memory cap (MB)",
+      "description": "0 = off. Otherwise heavy Node commands (tests, builds, type checks) run with NODE_OPTIONS=--max-old-space-size set to this, 1024 to 65536. It caps each Node process, not a whole run.",
+      "default": 0
+    },
+    "crashLog": {
+      "type": "boolean",
+      "title": "Crash log",
+      "description": "Keep a short log on disk of this session's commands and edits, so the next session in the folder knows where work stopped after a crash. Nothing is added to Claude's context while you work.",
+      "default": true
+    },
+    "crashLogDetail": {
+      "type": "string",
+      "title": "Crash log detail",
+      "description": "commands: commands, outcomes and edits (default). full: also the first 80 characters of each prompt and the end of each command's output; output can hold secrets that masking misses.",
+      "default": "commands"
+    },
+    "crashLogLines": {
+      "type": "number",
+      "title": "Crash log lines",
+      "description": "How many lines the crash log keeps, 250 to 1000.",
+      "default": 1000
     },
     "guardian": {
       "type": "boolean",
