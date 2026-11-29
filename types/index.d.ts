@@ -94,6 +94,49 @@ export type Average = { cpuWeighted: number; cpuSeconds: number; memWeighted: nu
 /** The sampling lease; `generation` rises on every takeover, and a holder whose generation changed stands down. */
 export type Lease = { sessionId: string; renewedAt: number; generation: number }
 
+/**
+ * One pacing claim (0.2.0): a heavy command running in the foreground (`fg`) or the background (`bg`), or a
+ * refused caller's place in line (`wait`). Never a command line: only the matched phrase.
+ */
+export type Claim = {
+  /** Unique: `<incarnation>-<n>`. */
+  id: string
+  /** The module incarnation that made it (a reload makes a new one). */
+  inc: string
+  /** The sub-agent's id; null on the main loop. */
+  agent: string | null
+  phrase: string
+  project: string
+  claimAt: number
+  kind: 'fg' | 'bg' | 'wait'
+  /** fg: when its hold ends without news; wait: when the ticket lapses; bg: unused (0). */
+  deadline: number
+  /** bg: the engine's background task id. */
+  taskId?: string
+  /** bg: pid@created of the task's processes, sticky. */
+  keys?: string[]
+  seenAliveAt?: number | null
+  /** bg: since when its liveness is unknown; null or absent while known. */
+  unknownSince?: number | null
+  convertedAt?: number | null
+  /** wait: when the slot was offered to it; its first refusal time is `since`. */
+  notifiedAt?: number | null
+  since?: number | null
+  /** Let through by /pace allow. */
+  allowed?: boolean
+}
+
+/** `heavy/slot-NN.json`: every claim of the session holding slot NN; `gen` rises on each takeover. */
+export type HeavyFile = { v: 1; sessionId: string; gen: number; claims: Claim[] }
+
+/** A request from an older module incarnation to the current writer (it may not write itself). */
+export type PaceSignal =
+  | { kind: 'release'; id: string }
+  | { kind: 'convert'; id: string; taskId: string | null; at: number }
+
+/** What the band shows about pacing. */
+export type PaceNote = { text: string; at: number; until: number }
+
 declare module 'claude-code' {
   interface PluginState {
     'chaos-guardian': {
@@ -105,6 +148,11 @@ declare module 'claude-code' {
       alert: Snapshot['alert']
       flags: Flag[]
       others: { name: string; load: Load | null }[]
+      /** Pacing: the incarnation allowed to write the heavy file, and requests from older ones (survive reloads). */
+      writer: string | null
+      signals: PaceSignal[]
+      /** Pacing rows for the band (a refusal, a free slot, a storage problem). */
+      pace: PaceNote[]
     }
   }
 }

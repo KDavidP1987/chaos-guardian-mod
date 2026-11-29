@@ -1,0 +1,607 @@
+// chaos-guardian pacing: pure rules (PLAN.md › 0.2.0 and its review dispositions). No engine calls here, so every
+// rule is tested directly (tests/pacing.test.ts). Command lines are read here to find heavy commands and are never
+// kept: a claim records only the matched phrase.
+import type { Claim, HeavyFile, Proc } from '../types'
+
+// ── what counts as heavy (P1, D6) ───────────────────────────────────────────────────────────────────────────────
+
+export const DEFAULT_HEAVY = [
+  // tests
+  'vitest', 'jest', 'mocha', 'pytest', 'playwright test', 'npm test', 'npm run test', 'pnpm test', 'yarn test',
+  'bun test', 'cargo test', 'go test', 'dotnet test', 'mvn test', 'gradle test', 'gradlew test', 'stryker',
+  // builds and checks
+  'npm run build', 'pnpm build', 'yarn build', 'next build', 'vite build', 'tsc', 'webpack', 'cargo build',
+  'dotnet build', 'mvn package', 'gradle build', 'gradlew build', 'docker build', 'docker buildx build',
+  'docker compose build', 'eslint', 'npm run lint',
+  // others
+  'codex exec', 'git push',
+].join(', ')
+
+export type Shell = 'bash' | 'powershell'
+
+const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun'])
+/** Package-manager built-ins that are not scripts (`pnpm install` is no script called install). */
+const PM_BUILTINS = new Set(['install', 'i', 'ci', 'add', 'remove', 'rm', 'uninstall', 'update', 'up', 'upgrade', 'outdated', 'ls', 'list', 'why',
+  'init', 'create', 'publish', 'pack', 'link', 'unlink', 'config', 'set', 'get', 'login', 'logout', 'whoami', 'info', 'view', 'audit', 'dedupe',
+  'prune', 'store', 'cache', 'version', 'help', 'exec', 'dlx', 'x', 'start', 'stop', 'restart', 'outdated', 'fund', 'doctor', 'env', 'root', 'bin'])
+/** Options that take a value, per program family, so the value is not read as the subcommand. */
+const VALUE_OPTS: Record<string, Set<string>> = {
+  pm: new Set(['--filter', '-F', '-C', '--dir', '--prefix', '--workspace', '-w', '--cwd', '--config', '--userconfig']),
+  git: new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace']),
+  docker: new Set(['-H', '--host', '--context', '-c', '--config', '--log-level']),
+  cargo: new Set(['-C', '--config', '-Z']),
+}
+
+/** `C:\x\npm.cmd` → `npm`; `./gradlew` → `gradlew`. */
+export function normExe(word: string): string {
+  return word.toLowerCase().replace(/^.*[\\/]/, '').replace(/\.(exe|cmd|bat|ps1|sh)$/, '')
+}
+
+type Segment = string[]
+
+/** Drops here-doc bodies (bash) and here-strings / block comments (PowerShell): they are data, not commands. */
+function dropData(text: string, shell: Shell): string {
+  if (shell === 'powershell') {
+    return text.replace(/@'[\s\S]*?\n'@/g, ' ').replace(/@"[\s\S]*?\n"@/g, ' ').replace(/<#[\s\S]*?#>/g, ' ')
+  }
+  const lines = text.split('\n')
+  const out: string[] = []
+  let end: { word: string; tabs: boolean } | null = null
+  for (const line of lines) {
+    if (end !== null) {
+      if ((end.tabs ? line.replace(/^\t+/, '') : line).trim() === end.word) end = null
+      continue
+    }
+    out.push(line)
+    const m = line.match(/<<(-?)\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?/)
+    if (m) end = { word: m[2]!, tabs: m[1] === '-' }
+  }
+  return out.join('\n')
+}
+
+/**
+ * Splits a command into segments of words, the way the shell would run them: separators (`&&`, `||`, `;`, `|`,
+ * `&`, newline, and the brackets of subshells, substitutions and script blocks) end a segment outside quotes;
+ * quotes are removed; `#` comments are dropped; an escaped separator does not split.
+ */
+export function segments(command: string, shell: Shell): Segment[] {
+  const text = dropData(command, shell)
+  const esc = shell === 'bash' ? '\\' : '`'
+  const out: Segment[] = []
+  let seg: string[] = []
+  let word = ''
+  let hasWord = false
+  const endWord = () => {
+    if (hasWord) seg.push(word)
+    word = ''
+    hasWord = false
+  }
+  const endSeg = () => {
+    endWord()
+    if (seg.length > 0) out.push(seg)
+    seg = []
+  }
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!
+    if (c === esc && i + 1 < text.length) {
+      const n = text[i + 1]!
+      if (n !== '\n') {
+        word += n
+        hasWord = true
+      }
+      i++
+      continue
+    }
+    if (c === "'") {
+      const j = text.indexOf("'", i + 1)
+      const stop = j < 0 ? text.length : j
+      word += text.slice(i + 1, stop)
+      hasWord = true
+      i = stop
+      continue
+    }
+    if (c === '"') {
+      // Inside double quotes a substitution still runs: its text is inspected as a command of its own.
+      let j = i + 1
+      let body = ''
+      while (j < text.length && text[j] !== '"') {
+        if (text[j] === esc && j + 1 < text.length) {
+          body += text[j + 1]
+          j += 2
+          continue
+        }
+        body += text[j]
+        j++
+      }
+      for (const m of body.matchAll(/\$\(([^)]*)\)/g)) out.push(...segments(m[1] ?? '', shell))
+      word += body
+      hasWord = true
+      i = j
+      continue
+    }
+    if (c === '#' && !hasWord) {
+      const j = text.indexOf('\n', i)
+      i = j < 0 ? text.length : j - 1
+      continue
+    }
+    if (c === '\n' || c === ';' || c === '|' || c === '&' || c === '(' || c === ')' || c === '{' || c === '}' || (shell === 'bash' && c === '`')) {
+      // `$(` and `${`: the `$` belongs to the bracket, not a word.
+      if ((c === '(' || c === '{') && word.endsWith('$')) {
+        word = word.slice(0, -1)
+        hasWord = word !== ''
+      }
+      // `2>&1` and `&>` are redirections, not separators.
+      if (c === '&' && (text[i - 1] === '>' || text[i + 1] === '>')) {
+        word += c
+        hasWord = true
+        continue
+      }
+      endSeg()
+      continue
+    }
+    if (c === ' ' || c === '\t' || c === '\r') {
+      endWord()
+      continue
+    }
+    word += c
+    hasWord = true
+  }
+  endSeg()
+  return out
+}
+
+const isAssign = (w: string) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w)
+/** Wrappers that run the rest of the segment as the command. */
+/** Claims one session keeps at most (its file holds up to 64): beyond this, requests are refused unrecorded. */
+export const CLAIM_CAP = 16
+
+const WRAPPERS = new Set(['env', 'time', 'nice', 'nohup', 'sudo', 'call', 'npx', 'bunx', 'pnpx', 'command', 'exec'])
+/** Wrapper options whose next word is their value, not the command. */
+const WRAPPER_VALUE_OPTS: Record<string, Set<string>> = {
+  env: new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string']),
+  time: new Set(['-o', '--output', '-f', '--format']),
+  nice: new Set(['-n', '--adjustment']),
+  sudo: new Set(['-u', '--user', '-g', '--group', '-h', '--host', '-p', '--prompt', '-C', '--close-from', '-D', '--chdir', '-r', '--role', '-t', '--type', '-U', '--other-user']),
+  npx: new Set(['-p', '--package']),
+  pnpx: new Set(['-p', '--package']),
+  exec: new Set(['-a']),
+}
+
+/**
+ * The segment's words from the command position on, wrappers and prefixes removed, normalised for matching:
+ * `npm`/`pnpm`/`yarn`/`bun` scripts become `<pm> run <script>`, `python -m X` becomes `X`, and the program name is
+ * normalised (path and extension removed). A nested shell (`bash -c "..."`, `pwsh -Command ...`, `cmd /c ...`)
+ * returns the inner text to inspect instead.
+ */
+export function commandWords(seg: Segment): { words: string[] } | { inner: string; shell: Shell } | null {
+  let i = 0
+  const w = seg
+  for (let guard = 0; guard < 20 && i < w.length; guard++) {
+    const raw = w[i]!
+    const exe = normExe(raw)
+    if (isAssign(raw)) {
+      i++
+      continue
+    }
+    if (WRAPPERS.has(exe)) {
+      i++
+      // Their own options (`nice -n 5`, `npx -y`, `env -u CI`, `sudo -u bob`): skip flags, the value of an option
+      // that takes one, and a number after any (code review r2 #3). `--opt=value` is one word.
+      const vals = WRAPPER_VALUE_OPTS[exe] ?? new Set<string>()
+      while (i < w.length && w[i]!.startsWith('-')) {
+        const opt = w[i]!
+        i++
+        if (opt === '--') break
+        if (i < w.length && (vals.has(opt) || /^\d+$/.test(w[i]!))) i++
+      }
+      continue
+    }
+    if ((exe === 'pnpm' || exe === 'yarn' || exe === 'npm' || exe === 'bun') && ['exec', 'dlx', 'x'].includes((w[i + 1] ?? '').toLowerCase())) {
+      i += 2
+      while (i < w.length && w[i]!.startsWith('-')) i++
+      if (w[i] === '--') i++
+      continue
+    }
+    if (exe === 'cmd' && /^\/[cks]$/i.test(w[i + 1] ?? '')) return { inner: w.slice(i + 2).join(' '), shell: 'bash' }
+    if ((exe === 'bash' || exe === 'sh' || exe === 'zsh') && (w[i + 1] === '-c' || w[i + 1] === '-lc')) return { inner: w[i + 2] ?? '', shell: 'bash' }
+    if (exe === 'powershell' || exe === 'pwsh') {
+      let j = i + 1
+      while (j < w.length && w[j]!.startsWith('-') && !/^-(c|command)$/i.test(w[j]!)) j++
+      if (/^-(c|command)$/i.test(w[j] ?? '')) return { inner: w.slice(j + 1).join(' '), shell: 'powershell' }
+      return { words: [exe, ...w.slice(i + 1)] }
+    }
+    if ((exe === 'python' || exe === 'python3' || exe === 'py') && w[i + 1] === '-m' && w[i + 2]) {
+      return { words: [normExe(w[i + 2]!), ...w.slice(i + 3)] }
+    }
+    break
+  }
+  if (i >= w.length) return null
+  const exe = normExe(w[i]!)
+  const rest = w.slice(i + 1)
+  const skipOpts = (family: string, words: string[]) => {
+    const vals = VALUE_OPTS[family] ?? new Set<string>()
+    const out: string[] = []
+    for (let k = 0; k < words.length; k++) {
+      const x = words[k]!
+      if (out.length === 0 && x.startsWith('-')) {
+        if (vals.has(x)) k++
+        continue
+      }
+      out.push(x)
+    }
+    return out
+  }
+  if (PACKAGE_MANAGERS.has(exe)) {
+    const r = skipOpts('pm', rest)
+    const sub = (r[0] ?? '').toLowerCase()
+    if (sub === 'run' || sub === 'run-script' || sub === 'rum' || sub === 'urn') {
+      const after = skipOpts('pm', r.slice(1))
+      return after[0] ? { words: [exe, 'run', after[0].toLowerCase(), ...after.slice(1)] } : null
+    }
+    if (sub === 'test' || sub === 't' || sub === 'tst') return { words: [exe, 'run', 'test', ...r.slice(1)] }
+    // pnpm, yarn and bun run a script by its bare name; npm does not.
+    if (exe !== 'npm' && sub && !PM_BUILTINS.has(sub)) return { words: [exe, 'run', sub, ...r.slice(1)] }
+    return { words: [exe, ...r] }
+  }
+  if (exe === 'git' || exe === 'docker' || exe === 'cargo') return { words: [exe, ...skipOpts(exe, rest).map((x, k) => (k === 0 ? x.toLowerCase() : x))] }
+  return { words: [exe, ...rest] }
+}
+
+/** The heavy list as phrases of normalised words (each phrase run through the same rules as a command). */
+export function parseHeavyList(text: string): string[][] {
+  const out: string[][] = []
+  for (const item of text.split(',')) {
+    const t = item.trim()
+    if (!t) continue
+    const segs = segments(t, 'bash')
+    const cw = segs[0] ? commandWords(segs[0]) : null
+    if (cw && 'words' in cw && cw.words.length > 0) out.push(cw.words.map(x => x.toLowerCase()))
+  }
+  return out
+}
+
+const ONLY_INFO = new Set(['--help', '-h', '--version', '-v', '-V', 'help', '--list', '--listtests', '--list-tests'])
+
+/** Whether word `t` stands for phrase word `p`: equal, or (last word only) `test:unit`, `test-e2e`, `build/x`. */
+const wordMatches = (t: string, p: string, isLast: boolean) =>
+  t === p || (isLast && t.startsWith(p) && /[:\-/]/.test(t.charAt(p.length)))
+
+function matchWords(words: string[], phrases: string[][]): string | null {
+  const lower = words.map(x => x.toLowerCase())
+  for (const p of phrases) {
+    if (p.length > lower.length) continue
+    if (!p.every((pw, k) => wordMatches(lower[k]!, pw, k === p.length - 1))) continue
+    const after = words.slice(p.length)
+    if (after.length === 1 && ONLY_INFO.has(after[0]!)) continue
+    return p.join(' ')
+  }
+  return null
+}
+
+/** The heavy phrase a command runs, or null. Nested shells are followed three levels deep. */
+export function heavyPhrase(command: string, shell: Shell, phrases: string[][], depth = 0): string | null {
+  if (depth > 3 || typeof command !== 'string' || command.length === 0) return null
+  for (const seg of segments(command.slice(0, 20_000), shell)) {
+    const cw = commandWords(seg)
+    if (cw === null) continue
+    const hit = 'inner' in cw ? heavyPhrase(cw.inner, cw.shell, phrases, depth + 1) : matchWords(cw.words, phrases)
+    if (hit !== null) return hit
+  }
+  return null
+}
+
+// ── claims (P2, K1–K3, O2) ──────────────────────────────────────────────────────────────────────────────────────
+
+export const TICK_MS = 30_000
+export const UNREADABLE_LIVE_OWNER_MS = 15 * 60_000
+export const UNKNOWN_CAP_MS = 4 * 60 * 60_000
+export const WAIT_LAPSE_MS = 15 * 60_000
+export const RESERVATION_MS = 30_000
+export const ALLOW_MS = 10 * 60_000
+/** A set that empties this soon after the conversion means attribution is unknown, not that the task ended. */
+export const EARLY_EMPTY_MS = 90_000
+export const FG_DEFAULT_TIMEOUT_MS = 120_000
+export const FG_MAX_TIMEOUT_MS = 600_000
+export const FG_SLACK_MS = 60_000 + 2 * TICK_MS
+
+export type PaceConfig = { heavySlots: number; pacingCpu: number; backgroundHoldMs: number }
+
+/** What a reader knows about one slot's heavy file. */
+export type SeenFile = {
+  slot: number
+  /** The parsed file, or 'unreadable' (exists, but did not parse or validate). */
+  file: HeavyFile | 'unreadable'
+  mtimeMs: number
+  /** The owning session's slot is live (heartbeat fresh, not ended). */
+  isOwnerLive: boolean
+  /** The owner's project name, for refusal texts. */
+  project: string
+}
+
+/** Process liveness from a fresh process table: 'alive' | 'dead', or 'unknown' with no fresh table. */
+export type KeyCheck = (keys: readonly string[]) => 'alive' | 'dead' | 'unknown'
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+const isTime = (n: unknown, at: number): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= at + 60_000
+const ID = /^[A-Za-z0-9_.:-]{1,80}$/
+const TASK = /^[A-Za-z0-9_-]{1,64}$/
+const KEY = /^\d+@[^@\s]+( [^@]+)*$/
+
+function asClaim(v: unknown, at: number): Claim | null {
+  if (!isObj(v)) return null
+  const c = v as unknown as Claim
+  if (typeof c.id !== 'string' || !ID.test(c.id) || typeof c.inc !== 'string' || !ID.test(c.inc)) return null
+  if (c.agent !== null && (typeof c.agent !== 'string' || c.agent.length > 80)) return null
+  if (typeof c.phrase !== 'string' || c.phrase.length > 80 || typeof c.project !== 'string' || c.project.length > 200) return null
+  if (c.kind !== 'fg' && c.kind !== 'bg' && c.kind !== 'wait') return null
+  if (!isTime(c.claimAt, at) || typeof c.deadline !== 'number' || !Number.isFinite(c.deadline)) return null
+  if (c.taskId !== undefined && (typeof c.taskId !== 'string' || !TASK.test(c.taskId))) return null
+  if (c.keys !== undefined && (!Array.isArray(c.keys) || c.keys.length > 400 || !c.keys.every(k => typeof k === 'string' && KEY.test(k)))) return null
+  for (const f of ['seenAliveAt', 'unknownSince', 'convertedAt', 'notifiedAt', 'since'] as const) {
+    const x = c[f]
+    if (x !== undefined && x !== null && !isTime(x, at)) return null
+  }
+  if (c.allowed !== undefined && typeof c.allowed !== 'boolean') return null
+  return c
+}
+
+/** A heavy file another session wrote, or null when anything in it is off (then it counts as unreadable). */
+export function asHeavyFile(value: unknown, at: number): HeavyFile | null {
+  if (!isObj(value)) return null
+  const f = value as unknown as HeavyFile
+  if (f.v !== 1 || typeof f.sessionId !== 'string' || !f.sessionId || !Number.isInteger(f.gen) || f.gen < 1) return null
+  if (!Array.isArray(f.claims) || f.claims.length > 64) return null
+  const claims: Claim[] = []
+  for (const c of f.claims) {
+    const ok = asClaim(c, at)
+    if (ok === null) return null
+    claims.push(ok)
+  }
+  return { v: 1, sessionId: f.sessionId, gen: f.gen, claims }
+}
+
+/** Whether a fg/bg claim still holds a slot, as any reader sees it. `os` decides what an emptied set means. */
+export function holds(c: Claim, isOwnerLive: boolean, at: number, cfg: PaceConfig, check: KeyCheck, os: 'windows' | 'macos'): boolean {
+  if (c.kind === 'wait') return false
+  if (c.kind === 'fg') {
+    if (at <= c.deadline) return true
+    // A live owner always removes or converts its claims: one past its deadline is of unknown liveness (O2).
+    return isOwnerLive && at <= c.deadline + cfg.backgroundHoldMs
+  }
+  // Background. The owner keeps it current while it lives; it can still be wrong for a tick, so readers check too.
+  const unknownHold = (since: number) => at <= since + Math.min(cfg.backgroundHoldMs, UNKNOWN_CAP_MS)
+  if (c.unknownSince !== undefined && c.unknownSince !== null) return unknownHold(c.unknownSince)
+  if (isOwnerLive) return true
+  const keys = c.keys ?? []
+  if (keys.length === 0) return unknownHold(c.convertedAt ?? c.claimAt)
+  const state = check(keys)
+  if (state === 'alive') return true
+  // No fresh table: unknown, held from the last time it was seen alive (K2).
+  if (state === 'unknown') return at <= (c.seenAliveAt ?? c.convertedAt ?? c.claimAt) + UNKNOWN_CAP_MS
+  // Dead in a fresh table. On macOS an emptied set is never proof (reparenting, G3): when liveness was lost is not
+  // known to a reader, so it is held as unknown from the last time it was seen alive, up to the cap.
+  return os === 'macos' ? at <= (c.seenAliveAt ?? c.convertedAt ?? c.claimAt) + UNKNOWN_CAP_MS : false
+}
+
+/** Whether a wait ticket still queues ahead of others (D5, E6). */
+export function waits(c: Claim, isOwnerLive: boolean, at: number): boolean {
+  if (c.kind !== 'wait' || !isOwnerLive) return false
+  if (c.notifiedAt !== undefined && c.notifiedAt !== null) return at - c.notifiedAt <= RESERVATION_MS
+  return at <= c.deadline
+}
+
+export type Holder = { sessionId: string; mine: boolean; project: string; claim: Claim | null; weight: number }
+
+/** Every claim that holds a slot now; an unreadable file holds them all (L2). */
+export function holders(files: SeenFile[], me: string, at: number, cfg: PaceConfig, check: KeyCheck, os: 'windows' | 'macos'): Holder[] {
+  const out: Holder[] = []
+  for (const s of files) {
+    if (s.file === 'unreadable') {
+      const window = s.isOwnerLive ? UNREADABLE_LIVE_OWNER_MS : UNKNOWN_CAP_MS
+      if (at - s.mtimeMs <= window) out.push({ sessionId: '?', mine: false, project: s.project, claim: null, weight: cfg.heavySlots })
+      continue
+    }
+    for (const c of s.file.claims) {
+      if (holds(c, s.isOwnerLive, at, cfg, check, os)) out.push({ sessionId: s.file.sessionId, mine: s.file.sessionId === me, project: s.project, claim: c, weight: 1 })
+    }
+  }
+  return out
+}
+
+/** Live wait tickets of other sessions, and of other agents of this one, oldest first. */
+export function waiters(files: SeenFile[], at: number): { sessionId: string; project: string; claim: Claim }[] {
+  const out: { sessionId: string; project: string; claim: Claim }[] = []
+  for (const s of files) {
+    if (s.file === 'unreadable') continue
+    for (const c of s.file.claims) if (waits(c, s.isOwnerLive, at)) out.push({ sessionId: s.file.sessionId, project: s.project, claim: c })
+  }
+  return out.sort((a, b) => (a.claim.since ?? a.claim.claimAt) - (b.claim.since ?? b.claim.claimAt) || a.sessionId.localeCompare(b.sessionId) || a.claim.id.localeCompare(b.claim.id))
+}
+
+/** The order in which claims hold the slots: claimAt, then sessionId, then id (P2 step 4). */
+export function rankOf(hs: Holder[], sessionId: string, id: string): number {
+  const ranked = hs
+    .filter(h => h.claim !== null)
+    .sort((a, b) => a.claim!.claimAt - b.claim!.claimAt || a.sessionId.localeCompare(b.sessionId) || a.claim!.id.localeCompare(b.claim!.id))
+  const unreadable = hs.filter(h => h.claim === null).reduce((s, h) => s + h.weight, 0)
+  const k = ranked.findIndex(h => h.sessionId === sessionId && h.claim!.id === id)
+  return k < 0 ? Infinity : k + unreadable
+}
+
+export type Precheck = { ok: true } | { ok: false; why: 'slot' | 'queue'; holders: Holder[]; ahead: number }
+
+/** Files only, before any claim is written: the slots are full, or an older waiter of someone else is in line. */
+export function precheck(files: SeenFile[], me: string, agent: string | null, at: number, cfg: PaceConfig, check: KeyCheck, os: 'windows' | 'macos'): Precheck {
+  const hs = holders(files, me, at, cfg, check, os)
+  const used = hs.reduce((s, h) => s + h.weight, 0)
+  if (used >= cfg.heavySlots) return { ok: false, why: 'slot', holders: hs, ahead: 0 }
+  const queue = waiters(files, at)
+  const mineAt = queue.findIndex(w => w.sessionId === me && w.claim.agent === agent)
+  const ahead = mineAt < 0 ? queue.length : mineAt
+  // Free slots go to the oldest waiters first: only as many as are ahead of this caller can be taken by them.
+  if (ahead > 0 && ahead >= cfg.heavySlots - used) return { ok: false, why: 'queue', holders: hs, ahead }
+  return { ok: true }
+}
+
+// ── texts (P5, D8) ──────────────────────────────────────────────────────────────────────────────────────────────
+
+export const minutesSince = (at: number, t: number) => Math.max(0, Math.round((at - t) / 60_000))
+
+export function holderText(h: Holder, at: number): string {
+  if (h.claim === null) return `a heavy command record of ${h.project || 'another session'} that cannot be read`
+  const who = h.mine ? (h.claim.agent ? 'a sub-agent of this session' : 'this session') : `another Claude session (${h.project})`
+  const how = h.claim.kind === 'bg' ? ' in the background' : ''
+  return `${who} has run a heavy command (${h.claim.phrase})${how} for ${minutesSince(at, h.claim.claimAt)} min`
+}
+
+export const DONT_POLL = 'Do not retry now, and do not sleep or poll for it. Carry on with work that needs no heavy command; chaos-guardian will add a note here when the slot is free for you. If nothing else is left, end your turn and tell the user you are waiting for the heavy slot.'
+
+export function refusalText(phrase: string, reason: string, heavySlots: number): string {
+  const limit = heavySlots === 1 ? 'only 1 heavy command runs at a time on this computer' : `only ${heavySlots} heavy commands run at once on this computer`
+  return `chaos-guardian pacing: ${phrase} was not started. ${reason}, and ${limit}. You can also run a smaller part (one test file) later. If it cannot wait, tell the user; they can type /pace allow to let your next heavy command through. ${DONT_POLL}`
+}
+
+// ── background processes (D3, E3, G3, H2) ───────────────────────────────────────────────────────────────────────
+
+const pidOfKey = (k: string) => Number(k.slice(0, k.indexOf('@')))
+
+/**
+ * A key's creation time in epoch ms, read from the key itself, so a process that has exited still dates its
+ * children: Windows FILETIME ticks (≥ 15 digits), epoch ms (shorter digits), or macOS `lstart` text. 0: unknown.
+ */
+export function keyCreatedMs(k: string): number {
+  const c = k.slice(k.indexOf('@') + 1)
+  if (/^\d{15,}$/.test(c)) {
+    const n = Number(c)
+    return Math.round(n / 10_000 - 11_644_473_600_000)
+  }
+  if (/^\d+$/.test(c)) return Number(c)
+  const t = c.trim().split(/\s+/)
+  if (t.length === 5) return Date.parse(`${t[1]} ${t[2]} ${t[4]} ${t[3]}`) || 0
+  return 0
+}
+
+/** The root's descendants created at or after `sinceMs` (a parent no younger than its child): a background task's. */
+export function newDescendants(procs: Proc[], root: { pid: number; created: string }, sinceMs: number): string[] {
+  const kids = new Map<number, Proc[]>()
+  for (const p of procs) {
+    const list = kids.get(p.ppid)
+    if (list) list.push(p)
+    else kids.set(p.ppid, [p])
+  }
+  const start = procs.find(p => p.pid === root.pid && p.created === root.created)
+  if (!start) return []
+  const out: string[] = []
+  const queue = [start]
+  const seen = new Set<number>([start.pid])
+  while (queue.length > 0) {
+    const p = queue.shift()!
+    for (const c of kids.get(p.pid) ?? []) {
+      if (seen.has(c.pid) || (p.createdMs > 0 && c.createdMs > 0 && c.createdMs < p.createdMs)) continue
+      seen.add(c.pid)
+      queue.push(c)
+      if (c.createdMs >= sinceMs - 2_000) out.push(`${c.pid}@${c.created}`)
+    }
+  }
+  return out
+}
+
+/**
+ * The sticky set: recorded keys stay (so a grandchild of an exited shell is still found by its parent pid), and every
+ * process whose parent is a recorded key, no older than it, joins. Returns the new set and whether any is alive.
+ */
+export function trackKeys(keys: readonly string[], procs: Proc[]): { keys: string[]; isAlive: boolean } {
+  const alive = new Set(procs.map(p => `${p.pid}@${p.created}`))
+  const set = new Set(keys)
+  const createdOf = new Map<number, number>()
+  for (const k of keys) {
+    const p = procs.find(q => `${q.pid}@${q.created}` === k)
+    createdOf.set(pidOfKey(k), p?.createdMs || keyCreatedMs(k))
+  }
+  let grew = true
+  for (let guard = 0; grew && guard < 20 && set.size < 400; guard++) {
+    grew = false
+    for (const p of procs) {
+      const k = `${p.pid}@${p.created}`
+      if (set.has(k) || !createdOf.has(p.ppid)) continue
+      const parentMs = createdOf.get(p.ppid)!
+      if (parentMs > 0 && p.createdMs > 0 && p.createdMs < parentMs) continue
+      set.add(k)
+      createdOf.set(p.pid, p.createdMs)
+      grew = true
+    }
+  }
+  const out = [...set].slice(-400)
+  return { keys: out, isAlive: out.some(k => alive.has(k)) }
+}
+
+/**
+ * The owner's update of one background claim from a fresh process table: alive → seen now; emptied → released on
+ * Windows after the first 90 s, unknown otherwise (H2). Returns the new claim, or null when it ends.
+ */
+export function updateBackground(c: Claim, procs: Proc[] | null, at: number, cfg: PaceConfig, os: 'windows' | 'macos'): Claim | null {
+  if (c.kind !== 'bg') return c
+  const unknown = (since: number) => (at <= since + Math.min(cfg.backgroundHoldMs, UNKNOWN_CAP_MS) ? { ...c, unknownSince: since } : null)
+  // The check failed: liveness is unknown from now (a later check that sees it alive clears this).
+  if (procs === null) return unknown(c.unknownSince ?? at)
+  const keys = c.keys ?? []
+  if (keys.length === 0) return unknown(c.unknownSince ?? c.convertedAt ?? at)
+  const t = trackKeys(keys, procs)
+  if (t.isAlive) return { ...c, keys: t.keys, seenAliveAt: at, unknownSince: null }
+  if (c.unknownSince != null) return unknown(c.unknownSince)
+  const isEarly = at - (c.convertedAt ?? c.claimAt) <= EARLY_EMPTY_MS
+  if (os === 'windows' && !isEarly) return null
+  return unknown(at)
+}
+
+// ── task signals (D3, E4) ───────────────────────────────────────────────────────────────────────────────────────
+
+/** Task ids a background-task notification reports as finished (completed, failed, killed, stopped). */
+export function finishedTasks(text: string): string[] {
+  const out: string[] = []
+  const blocks = text.match(/<task-notification>[\s\S]*?<\/task-notification>/g) ?? [text]
+  for (const b of blocks) {
+    const id = b.match(/<task-id>\s*([A-Za-z0-9_-]{1,64})\s*<\/task-id>/)?.[1]
+    const status = b.match(/<status>\s*([a-z_]+)\s*<\/status>/i)?.[1]?.toLowerCase()
+    if (id && status && /^(completed|failed|killed|stopped|cancelled|canceled|error|exited)$/.test(status)) out.push(id)
+  }
+  return out
+}
+
+/** Whether a TaskOutput/GetTask result says the task is no longer running. */
+export function isTaskOver(result: unknown, text: string | undefined): boolean {
+  if (isObj(result)) {
+    const s = String(result.status ?? (isObj(result.task) ? result.task.status : '') ?? '').toLowerCase()
+    if (s) return s !== 'working' && s !== 'running' && s !== 'pending' && s !== 'in_progress'
+  }
+  const t = (text ?? '').toLowerCase()
+  if (/<status>\s*(running|working|pending)/.test(t) || /\bstill running\b/.test(t)) return false
+  return /<status>\s*(completed|failed|killed|stopped|exited)/.test(t) || /\b(exit code|exited with|has completed|was stopped|was killed)\b/.test(t)
+}
+
+// ── CPU now (P4, D7) ────────────────────────────────────────────────────────────────────────────────────────────
+
+/** sampler/cpu-now-windows.ps1 → CPU %, or null. */
+export function parseCpuNowWindows(text: string): number | null {
+  try {
+    const o = JSON.parse(text.trim()) as Record<string, unknown>
+    if (o.v !== 1) return null
+    const s = (x: unknown) => (typeof x === 'string' && /^\d{1,20}$/.test(x) ? x : null)
+    const i0 = s(o.idle0), s0 = s(o.stamp0), i1 = s(o.idle1), s1 = s(o.stamp1)
+    if (!i0 || !s0 || !i1 || !s1) return null
+    const dI = Number(BigInt(i1) - BigInt(i0))
+    const dS = Number(BigInt(s1) - BigInt(s0))
+    if (!(dS > 0) || dI < 0) return null
+    return Math.min(100, Math.max(0, 100 * (1 - dI / dS)))
+  } catch {
+    return null
+  }
+}
+
+/** sampler/cpu-now-macos.sh → CPU %, or null. */
+export function parseCpuNowMac(text: string): number | null {
+  const m = text.match(/^cpuidle\s+(\d+(?:\.\d+)?)\s*$/m)
+  if (!m) return null
+  const idle = Number(m[1])
+  return Number.isFinite(idle) && idle >= 0 && idle <= 100 ? 100 - idle : null
+}

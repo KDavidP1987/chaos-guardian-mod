@@ -225,6 +225,9 @@ export type KeeperReading = {
   t: string; cpu: string; active: number; members: number; ws: number; assigned: number; failed: number; pids: number[]
   /** Members whose working set could not be read (not in `ws`). */
   unread: number[]
+  /** The computer's raw CPU counters at this reading (0.2.0 keepers); null when absent or unread. */
+  mIdle?: string | null
+  mStamp?: string | null
 }
 
 /** A keeper line, `{ error }` when it says why it stopped, or null for anything else. */
@@ -241,7 +244,11 @@ export function parseKeeper(line: string): KeeperReading | { error: string } | n
     // `unread` is absent from older keepers: none.
     const unread = o.unread === undefined ? [] : o.unread
     if (!isPids(unread)) return null
-    return { t: o.t, cpu: o.cpu, active: o.active, members: o.members, ws: o.ws as number, assigned: o.assigned, failed: o.failed, pids: o.pids, unread }
+    const counter = (x: unknown) => (isTicks(x) ? x : null)
+    return {
+      t: o.t, cpu: o.cpu, active: o.active, members: o.members, ws: o.ws as number, assigned: o.assigned, failed: o.failed, pids: o.pids, unread,
+      mIdle: counter(o.mIdle), mStamp: counter(o.mStamp),
+    }
   } catch {
     return null
   }
@@ -280,6 +287,34 @@ export function keeperAt(readings: readonly KeeperReading[], atMs: number, toler
     }
   }
   return best
+}
+
+/**
+ * The keeper reading that starts a snapshot's interval: the newest at or before `startMs` (within tolerance), or,
+ * for a session that started inside the interval, its first reading after `startMs` and before `endMs` (E9), so
+ * its first snapshot shows the part of the interval it was there for instead of n/a.
+ */
+export function keeperStart(readings: readonly KeeperReading[], startMs: number, endMs: number, toleranceMs: number): KeeperReading | null {
+  const before = keeperAt(readings, startMs, toleranceMs)
+  if (before !== null) return before
+  let first: KeeperReading | null = null
+  for (const r of readings) {
+    const t = fileTimeToMs(r.t)
+    if (t > startMs && t < endMs && (first === null || t < fileTimeToMs(first.t))) first = r
+  }
+  return first
+}
+
+/**
+ * The computer's CPU now from the keeper's two newest readings (P4): at most 20 s apart, the newest at most 40 s
+ * old (by `gotAt`). Null when they are missing or too far apart.
+ */
+export function keeperMachineCpu(readings: readonly KeeperReading[], newestGotAt: number | null, at: number): number | null {
+  if (readings.length < 2 || newestGotAt === null || at - newestGotAt > 40_000) return null
+  const a = readings[readings.length - 2]!
+  const b = readings[readings.length - 1]!
+  if (fileTimeToMs(b.t) - fileTimeToMs(a.t) > 20_000) return null
+  return windowsCpu(a.mIdle ?? null, a.mStamp ?? null, b.mIdle ?? null, b.mStamp ?? null)
 }
 
 /** Computer CPU not used by any open Claude session (other programs, and on macOS short-lived session work). */

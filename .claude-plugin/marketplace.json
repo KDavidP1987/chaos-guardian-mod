@@ -1,13 +1,13 @@
 {
   "name": "chaos-guardian-mod",
   "owner": { "name": "SkillEra IO, LLC", "url": "https://skillera.io" },
-  "metadata": { "description": "chaos-guardian, a Claude Code mod by SkillEra: per-session CPU and memory, overload warnings, and cleanup of leftover processes." },
+  "metadata": { "description": "chaos-guardian, a Claude Code mod by SkillEra: per-session CPU and memory, pacing of heavy commands across sessions, overload warnings, and cleanup of leftover processes." },
   "plugins": [
     {
       "name": "chaos-guardian",
       "source": "./",
-      "description": "See how much CPU and memory each Claude Code session takes, get warned when the computer stays overloaded, and, with the opt-in guardian, close processes that ended sessions left behind.",
-      "version": "0.1.1",
+      "description": "See how much CPU and memory each Claude Code session takes, let heavy commands (tests, builds) take turns across sessions so the computer is not overloaded, and, with the opt-in guardian, close processes that ended sessions left behind.",
+      "version": "0.2.0",
       "category": "productivity"
     }
   ]

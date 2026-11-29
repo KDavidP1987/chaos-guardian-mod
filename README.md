@@ -5,7 +5,7 @@
 every session's share of CPU and memory, warns you when the machine stays overloaded, and can clean up the
 processes that sessions leave behind.**
 
-[![version 0.1.0](https://img.shields.io/badge/version-0.1.0-1F3A5F)](.claude-plugin/plugin.json)
+[![version 0.2.0](https://img.shields.io/badge/version-0.2.0-1F3A5F)](.claude-plugin/plugin.json)
 [![Claude Code mod](https://img.shields.io/badge/Claude%20Code-mod-2E7D6B)](#install)
 [![license MIT](https://img.shields.io/badge/license-MIT-2E7D6B)](LICENSE)
 [![by SkillEra](https://img.shields.io/badge/by-SkillEra-22262B)](https://skillera.io)
@@ -25,6 +25,9 @@ chaos-guardian adds one row above the prompt in every session:
   started, at the last check and on average since it began. `/load` lists every open session side by side.
 - **When the computer is in trouble.** If CPU or memory stays at 90 % or more for 10 minutes (brief peaks are
   fine), every session shows a warning naming the heaviest ones.
+- **One heavy job at a time.** When two sessions (or two sub-agents) both start a test run or a build, they
+  fight over the processor and both crawl. Pacing lets one heavy command run at a time across every session.
+  The other is refused with the reason, carries on with other work, and is told when the slot is free.
 - **What was left behind.** With the guardian on, processes left by sessions that have ended are closed for you.
   Heavy processes that sit idle under a live session are pointed out to you and to that session's Claude, and
   are closed only when you say so.
@@ -37,6 +40,7 @@ chaos-guardian adds one row above the prompt in every session:
 | **Averages, not just snapshots** | A time-weighted average since the session started, kept across reloads. |
 | **You choose how often** | Every 2 to 15 minutes (5 by default). One session measures for all of them. |
 | **Overload warning** | CPU or memory over your threshold for your window, shown in every session, one notice per episode. |
+| **Pacing (on by default)** | Tests, builds, lint, type checks and `git push` take turns across all sessions and sub-agents, and wait while the CPU is above 85 %. `/pace` shows who holds the slot. |
 | **Orphan cleanup (opt-in)** | Processes left by ended sessions are closed after a grace period, each one logged. |
 | **Idle-process report (opt-in)** | Heavy, idle processes under a live session are listed; `/guardian close <id>` closes one. |
 | **Light** | One measurement for the whole machine, one to two seconds every 5 minutes (1.5 s on a 24-core Windows PC with 600 processes). No model calls, no network. |
@@ -68,6 +72,9 @@ The row appears on its own about a minute after a session starts.
 - `/guardian` lists the idle processes started by this session, with a short id for each, and the most recent
   closes. `/guardian close <id>` closes one. It checks again first: if the process has changed or ended, it says
   so and closes nothing.
+- `/pace` shows who holds the heavy slot and who waits. `/pace allow` lets this session's next heavy command
+  through once; `/pace off` and `/pace on` turn pacing off and on for this session; `/pace release <id>` frees a
+  hold of this session that you know has ended.
 
 Settings live in `/config` under chaos-guardian:
 
@@ -77,6 +84,11 @@ Settings live in `/config` under chaos-guardian:
 | **Show disk I/O** | off | Adds this session's disk reads and writes per second (Windows). |
 | **Show other sessions** | off | Lists your other sessions under this one's row. |
 | **Count every process (Windows)** | on | Counts short commands and detached processes exactly (see *How it works*). Off: sampled processes only, shown with `≈`. |
+| **Pacing** | on | Heavy commands take turns (see *Pacing*). |
+| **Pacing CPU limit (%)** | 85 | A heavy command does not start while the computer's CPU is at or above this, 50 to 100. |
+| **Heavy commands at once** | 1 | Across all sessions on the computer, 1 to 4. |
+| **Heavy commands** | tests, builds, lint, `tsc`, `codex exec`, `git push` | The list that counts as heavy (see *Pacing*). |
+| **Background hold (minutes)** | 60 | How long a background heavy command keeps the slot when chaos-guardian can't tell whether it still runs, 5 to 120. |
 | **Guardian** | off | Turns on orphan cleanup and the idle-process report. The overload warning is always on. |
 | **Tell Claude about idle processes** | on | With the guardian on, gives the session's Claude a short note when its own processes sit idle. |
 | **Orphan grace (minutes)** | 10 | How long a leftover process must stay before it is closed. |
@@ -85,6 +97,33 @@ Settings live in `/config` under chaos-guardian:
 | **Load threshold (%)** | 90 | The overload level for CPU and memory. |
 | **Sustained for (minutes)** | 10 | How long the load must stay over the threshold. |
 | **Never close** | editors, browsers, terminals, Docker, Ollama | Program names the guardian never closes. |
+
+## Pacing
+
+Every Bash and PowerShell command Claude runs, in the main session and in every sub-agent, passes by
+chaos-guardian first. A command is heavy when one of its parts starts with a phrase on the **Heavy commands**
+list. `cd app && npx vitest run`, `pnpm --filter web test`, `bash -c "npm run build"` and `python -m pytest` are
+heavy. `echo vitest`, `git log --grep vitest`, `vitest --version` and the text of a heredoc are not.
+
+A heavy command starts only when all of these hold:
+
+1. No other heavy command runs anywhere (or fewer than **Heavy commands at once**), in this session or another.
+2. No earlier refused request is waiting for the slot.
+3. The computer's CPU is under the **Pacing CPU limit**. If the CPU can't be read, this check passes.
+
+Otherwise the command is not run and Claude reads why: who holds the slot and for how long, or the CPU figure.
+It is told to go on with other work, not to sleep or retry in a loop. When the slot frees, the first waiting
+session gets a toast, a row above the prompt and a note for its Claude (the note waits for Claude's next turn;
+it never starts one).
+
+- **Background runs keep the slot.** A heavy command run in the background holds the slot until its task ends.
+  chaos-guardian follows its processes. If it loses track of them, it holds the slot for the **Background hold**
+  and then releases it with a notice.
+- **A crashed session can't block you.** A hold whose session has ended expires; `/pace` shows each hold and its
+  age.
+- **You stay in charge.** `/pace allow` lets one command through now; `/pace off` stops pacing in this session.
+  It is cooperative: a heavy program started some other way (a terminal of your own) is not paced, but it does
+  count toward the CPU check.
 
 ## What the guardian will and won't close
 
@@ -106,7 +145,8 @@ anything it reads looks wrong, it does nothing. Every close is written to `~/.cl
 
 Nothing leaves your computer. chaos-guardian makes no model calls and no network requests. The shared files
 hold process ids, program names, start times, CPU and memory figures. Command lines are read only to recognize
-Claude's own processes and are never written to disk.
+Claude's own processes and are never written to disk. Pacing records only the phrase a command matched
+(`vitest`, `git push`), the project's folder name and times, in `~/.claude/chaos-guardian/heavy/`.
 
 ## How it works
 
@@ -144,6 +184,12 @@ ended between two listings is missing from it. `/load` gives the reason.
 
 **Why does my row say n/a?** The session's Claude process could not be found, so its numbers would be guesses.
 The guardian never acts on a session it cannot identify.
+
+**Claude says a command "was not started". Is something broken?** No: pacing held it back, and the message
+says why. Run `/pace` to see who holds the slot, or `/pace allow` to let it through.
+
+**My command isn't heavy but is paced (or the reverse).** Edit **Heavy commands** in `/config`. The list
+replaces the default.
 
 **What about the GPU and network?** Not yet. They are planned for a later version.
 

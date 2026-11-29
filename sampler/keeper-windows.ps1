@@ -151,7 +151,15 @@ while ($true) {
       if ($one -lt 0) { $unread.Add($id) } else { $ws += [uint64]$one }
     }
   }
-  $line = @{ v = 1; t = [string][DateTime]::UtcNow.ToFileTimeUtc(); cpu = [string]$cpu; active = [int]$active; members = [int]$count; ws = $ws; assigned = $assigned; failed = $failed; pids = @($pids); unread = @($unread) }
+  # The computer's raw CPU counters, so pacing can tell the CPU now without a run of its own (one small read).
+  $mIdle = $null
+  $mStamp = $null
+  try {
+    $m = Get-CimInstance Win32_PerfRawData_PerfOS_Processor -Filter "Name='_Total'" -Property PercentProcessorTime,Timestamp_Sys100NS
+    $mIdle = [string]$m.PercentProcessorTime
+    $mStamp = [string]$m.Timestamp_Sys100NS
+  } catch { }
+  $line = @{ v = 1; t = [string][DateTime]::UtcNow.ToFileTimeUtc(); cpu = [string]$cpu; active = [int]$active; members = [int]$count; ws = $ws; assigned = $assigned; failed = $failed; pids = @($pids); unread = @($unread); mIdle = $mIdle; mStamp = $mStamp }
   # A closed pipe (the session is gone) throws here and ends the keeper.
   [Console]::Out.WriteLine(($line | ConvertTo-Json -Compress))
   [Console]::Out.Flush()

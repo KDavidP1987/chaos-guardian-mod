@@ -1,13 +1,19 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Average, Flag, Lease, Proc, Slot, Snapshot } from '../types'
+import type { Average, Claim, Flag, HeavyFile, Lease, PaceNote, PaceSignal, Proc, Slot, Snapshot } from '../types'
 import {
   addToAverage, asSlot, asSnapshot, bandText, bytes, decideLease, findIdle, findOrphans, findRoot, isSlotEnded,
-  keeperAt, keeperCpu, keyOf, loadOf, minutes, nextSnapshot, outsideSessions, parseKeeper, parseMac, parseProtected,
-  parseWindows, pct, sessionTree, shortId, sustained, treeOf, withoutNested,
+  keeperAt, keeperCpu, keeperMachineCpu, keeperStart, keyOf, loadOf, minutes, nextSnapshot, outsideSessions,
+  parseKeeper, parseMac, parseProtected, parseWindows, pct, sessionTree, shortId, sustained, treeOf, withoutNested,
 } from './core'
 import type { GuardianConfig, KeeperReading, Raw } from './core'
+import {
+  ALLOW_MS, CLAIM_CAP, DEFAULT_HEAVY, DONT_POLL, FG_DEFAULT_TIMEOUT_MS, FG_MAX_TIMEOUT_MS, FG_SLACK_MS, UNKNOWN_CAP_MS, WAIT_LAPSE_MS,
+  asHeavyFile, finishedTasks, heavyPhrase, holderText, holders, holds, isTaskOver, minutesSince, newDescendants,
+  parseCpuNowMac, parseCpuNowWindows, parseHeavyList, precheck, rankOf, refusalText, updateBackground, waiters, waits,
+} from './pacing'
+import type { KeyCheck, PaceConfig, SeenFile, Shell } from './pacing'
 
 type Engine = EngineInterface
 
@@ -30,6 +36,9 @@ const machineAtom = atom({ plugin: 'chaos-guardian', key: 'machine' } as const, 
 const alertAtom = atom({ plugin: 'chaos-guardian', key: 'alert' } as const, null)
 const flagsAtom = atom({ plugin: 'chaos-guardian', key: 'flags' } as const, [])
 const othersAtom = atom({ plugin: 'chaos-guardian', key: 'others' } as const, [])
+const writerAtom = atom({ plugin: 'chaos-guardian', key: 'writer' } as const, null)
+const signalsAtom = atom({ plugin: 'chaos-guardian', key: 'signals' } as const, [])
+const paceAtom = atom({ plugin: 'chaos-guardian', key: 'pace' } as const, [])
 
 /** The module's own working state; a reload starts it over, the files and $.state keep the rest. */
 const S = {
@@ -61,6 +70,36 @@ const S = {
   nestedWaitsFor: 0,
   keeperState: 'off' as 'off' | 'starting' | 'running' | 'stopped',
   keeperWhy: '',
+  isInteractive: true,
+  // ── pacing (0.2.0) ──
+  pacing: true,
+  /** /pace off for this session. */
+  isPaceOff: false,
+  pace: { heavySlots: 1, pacingCpu: 85, backgroundHoldMs: 60 * 60_000 } as PaceConfig,
+  heavyList: [] as string[][],
+  /** This module incarnation's id: only the incarnation named in $.state `writer` writes the heavy file. */
+  inc: '',
+  claimN: 0,
+  /** This session's claims: the truth for its own heavy file (it is the only writer). */
+  mine: [] as Claim[],
+  /** The heavy file's generation for the current slot; 0 until established (then claims on disk are adopted). */
+  heavyGen: 0,
+  /** Claims whose call this incarnation is still waiting on. */
+  inFlight: new Set<string>(),
+  queue: Promise.resolve() as Promise<unknown>,
+  /** Admissions wait until this time after a (re)load, so writes of an older incarnation settle first (O1). */
+  readyAt: 0,
+  cpuCache: null as null | { at: number; cpu: number | null; source: string },
+  allowUntil: 0,
+  lastRefusal: new Map<string, number>(),
+  lastEpisodeAt: 0,
+  storageFailed: false,
+  bgTick: 0,
+  bgCost: null as null | { wallMs: number; at: number },
+  /** Heavy files at slots this session moved away from, not yet confirmed empty. */
+  pendingClears: new Set<number>(),
+  /** A move whose claims are not yet confirmed at the new slot: the session record stays where it was until then. */
+  isRecordPending: false,
 }
 
 const pad = (n: number) => String(n).padStart(2, '0')
@@ -100,7 +139,8 @@ async function readSlots($: Engine, at: number): Promise<(Slot & { slot: number 
 
 async function writeSlot($: Engine) {
   const base = await folder($)
-  if (base === null || S.record === null || S.slot < 0) return
+  // While a move waits for its claims to be confirmed at the new slot, the record is not moved yet (code review r6).
+  if (base === null || S.record === null || S.slot < 0 || S.isRecordPending) return
   await $.fs.write(slotFile(base, S.slot), JSON.stringify(S.record)).catch(() => undefined)
 }
 
@@ -111,12 +151,41 @@ async function claim($: Engine, at: number) {
   let pick = all.find(s => s.sessionId === S.record!.sessionId)?.slot ?? -1
   for (let n = 0; pick < 0 && n < SLOTS; n++) {
     const s = held.get(n)
-    // A slot is free when nobody holds it, or its session ended long enough ago that its orphans were handled.
-    if (s === undefined || (isSlotEnded(s, at) && at - (s.endedAt ?? s.heartbeatAt) > S.cfg.orphanGraceMs * 3)) pick = n
+    // A slot is free when nobody holds it, or its session ended long enough ago that its orphans were handled,
+    // and its heavy file holds nothing that may still matter (K1).
+    if (S.pendingClears.has(n)) continue
+    if ((s === undefined || (isSlotEnded(s, at) && at - (s.endedAt ?? s.heartbeatAt) > S.cfg.orphanGraceMs * 3)) && (await heavyReusable($, n, at))) pick = n
   }
   if (pick < 0) return
+  if (pick !== S.slot) {
+    // Moving with claims: the session record is the handoff pointer (code review r6 #1). The claims are first
+    // published and confirmed at the new slot (flush), then the record names the new slot, and only then is the old
+    // copy emptied (code review r3 #1). Until the record moves, readers count both copies: overlap, never a gap.
+    if (S.slot >= 0 && S.heavyGen > 0) {
+      S.pendingClears.add(S.slot)
+      if (S.mine.length > 0) S.isRecordPending = true
+    }
+    S.heavyGen = 0
+  }
   S.slot = pick
+  if (S.isRecordPending) return
   await writeSlot($)
+  if (S.pendingClears.size > 0) await clearPending($)
+}
+
+/** After a confirmed write at a new slot: the record moves there, then the old copies are emptied. */
+async function finishMove($: Engine) {
+  if (!S.isRecordPending) return
+  const base = await folder($)
+  if (base === null || S.record === null || S.slot < 0) return
+  // The record is the pointer readers follow: confirmed by reading it back before any old copy is emptied (r7 #1).
+  // On failure the move stays pending; the next write tries again.
+  const path = slotFile(base, S.slot)
+  await $.fs.write(path, JSON.stringify(S.record)).catch(() => undefined)
+  const back = asSlot(await readJson($, path), await $.clock.now())
+  if (back === null || back.sessionId !== S.record.sessionId) return
+  S.isRecordPending = false
+  await clearPending($)
 }
 
 /** The plugin's folder, set at session start. */
@@ -335,7 +404,8 @@ async function consume($: Engine, at: number) {
     // period (15 s) early: work in those seconds counts in the neighbouring interval, never lost from the average.
     const prevAt = snap.history.length >= 2 ? snap.history[snap.history.length - 2]!.at : null
     const end = job !== null ? keeperAt(S.keeperHistory, snap.at, KEEPER_MATCH_MS) : null
-    const start = end !== null && prevAt !== null ? keeperAt(S.keeperHistory, prevAt, KEEPER_MATCH_MS) : null
+    // A session that started inside the interval starts from its first reading in it (E9), not n/a.
+    const start = end !== null && prevAt !== null ? keeperStart(S.keeperHistory, prevAt, snap.at, KEEPER_MATCH_MS) : null
     const jobCpu = end !== null && start !== null && start !== end ? keeperCpu(start, end, snap.cores) : null
     // Members at either end of the interval: a process alive at the snapshot that was in the job then is in one.
     const own = loadOf(snap, tree, end !== null ? { cpu: jobCpu, ws: end.ws, members: end.members, pids: [...end.pids, ...(start?.pids ?? [])], unread: end.unread } : null)
@@ -400,13 +470,23 @@ async function tick($: Engine) {
     S.lastTickAt = at
     const id = await $.session.id()
     if (id !== S.record.sessionId) S.record = { ...S.record, sessionId: id, startedAt: at, tree: [], load: null }
+    // Back from a pause (sleep, a stalled loop): its heavy file may have been taken over meanwhile, so the next write
+    // re-reads who owns it, adopting its own claims or standing down (code review r2 #1).
+    if (at - S.record.heartbeatAt > 2 * TICK_MS) S.heavyGen = 0
     S.record = { ...S.record, heartbeatAt: at }
     const base = await folder($)
     if (base === null) return
     const onDisk = asSlot(await readJson($, slotFile(base, S.slot)), at)
     if (S.slot < 0 || (onDisk !== null && onDisk.sessionId !== S.record.sessionId)) await claim($, at)
     else await writeSlot($)
+    // A move with claims: publish them at the new slot now, not after this tick's sampling (code review r6 #1).
+    if (S.isRecordPending && S.pacing) await enqueue(() => save($))
 
+    // A headless session (claude -p) only paces: it never samples or reads the snapshot for a band.
+    if (!S.isInteractive) {
+      await paceTick($, at)
+      return
+    }
     const lease = await readLease($)
     const slots = await readSlots($, at)
     const holder = lease ? slots.find(s => s.sessionId === lease.sessionId) : undefined
@@ -428,8 +508,510 @@ async function tick($: Engine) {
       S.heldTicks = 0
     }
     await consume($, at)
+    await paceTick($, at)
   } finally {
     S.isBusy = false
+  }
+}
+
+// ── pacing (0.2.0; PLAN.md › 0.2.0 and its review dispositions) ─────────────────────────────────────────────────
+
+const heavyDir = (base: string) => `${base}/heavy`
+const heavyFile = (base: string, n: number) => `${heavyDir(base)}/slot-${pad(n)}.json`
+const osName = () => (S.isWindows ? 'windows' : 'macos') as 'windows' | 'macos'
+const project = () => S.record?.name ?? ''
+
+/** Runs `fn` after every earlier pacing step of this session: one writer, one step at a time (D2). */
+function enqueue<T>(fn: () => Promise<T>): Promise<T> {
+  const run = S.queue.then(fn, fn)
+  S.queue = run.catch(() => undefined)
+  return run
+}
+
+async function note($: Engine, text: string, at: number, forMs: number) {
+  await update($, paceAtom, (all: PaceNote[]) => [...all.filter(n => n.until > at && n.text !== text), { text, at, until: at + forMs }].slice(-4))
+}
+
+/** Liveness of process keys for a reader: from the shared snapshot when it is fresh (≤ 2 intervals), else unknown. */
+async function keyCheck($: Engine, at: number): Promise<KeyCheck> {
+  const snap = await readSnapshot($, at)
+  if (snap === null || at - snap.at > 2 * snap.intervalMs) return () => 'unknown'
+  const alive = new Set(snap.procs.map(keyOf))
+  return keys => (keys.some(k => alive.has(k)) ? 'alive' : 'dead')
+}
+
+/** Every slot's heavy file as a reader sees it; this session's own is its in-memory claims (it is the writer). */
+async function seenFiles($: Engine, at: number): Promise<SeenFile[]> {
+  const base = await folder($)
+  if (base === null || !(await $.fs.exists(heavyDir(base)))) return S.record && S.slot >= 0 ? [mineAsSeen()] : []
+  const entries = await $.fs.list(heavyDir(base))
+  const slots = await readSlots($, at)
+  const bySlot = new Map(slots.map(s => [s.slot, s]))
+  const out: SeenFile[] = []
+  for (const en of entries) {
+    const m = en.name.match(/^slot-(\d\d)\.json$/)
+    if (!m) continue
+    const n = Number(m[1])
+    if (n === S.slot) continue
+    const parsed = asHeavyFile(await readJson($, heavyFile(base, n)), at)
+    let file: HeavyFile | 'unreadable' = parsed ?? 'unreadable'
+    if (file === 'unreadable') {
+      // A write in progress: read once more (E2).
+      await $.clock.sleep(150)
+      file = asHeavyFile(await readJson($, heavyFile(base, n)), at) ?? 'unreadable'
+    }
+    const owner = file === 'unreadable' ? bySlot.get(n) : slots.find(s => s.sessionId === (file as HeavyFile).sessionId)
+    if (file !== 'unreadable') {
+      // This session's claims are its in-memory ones; a live session's claims are those at its own slot, so a copy
+      // left at a slot it moved away from is not counted twice (code review r3 #1).
+      if (S.record !== null && file.sessionId === S.record.sessionId) continue
+      if (owner !== undefined && owner.slot !== n) continue
+    }
+    out.push({ slot: n, file, mtimeMs: en.mtimeMs, isOwnerLive: owner !== undefined && !isSlotEnded(owner, at), project: owner?.name ?? '' })
+  }
+  if (S.record && S.slot >= 0) out.push(mineAsSeen())
+  return out
+}
+
+const mineAsSeen = (): SeenFile => ({
+  slot: S.slot, file: { v: 1, sessionId: S.record!.sessionId, gen: Math.max(1, S.heavyGen), claims: S.mine }, mtimeMs: 0, isOwnerLive: true, project: project(),
+})
+
+/**
+ * Empties this session's heavy file at slot `n` (left behind by a move) and confirms it: done when the file is gone,
+ * unreadable-free and empty, or no longer this session's. Until then the slot stays in S.pendingClears and every
+ * tick tries again (code review r4 #1).
+ */
+async function clearHeavy($: Engine, n: number): Promise<boolean> {
+  const base = await folder($)
+  if (base === null || S.record === null) return false
+  const me = S.record.sessionId
+  const isDone = (f: HeavyFile | null) => f !== null && (f.sessionId !== me || f.claims.length === 0)
+  const path = heavyFile(base, n)
+  for (let t = 0; t < 3; t++) {
+    const at = await $.clock.now()
+    if (!(await $.fs.exists(path))) return true
+    const f = asHeavyFile(await readJson($, path), at)
+    if (isDone(f)) return true
+    // Unreadable: maybe another session's write in progress. Never overwrite what is not provably this session's
+    // (code review r5 #1); try again next tick.
+    if (f === null) return false
+    if ((await read($, writerAtom)) !== S.inc) return false
+    await $.fs.write(path, JSON.stringify({ v: 1, sessionId: me, gen: f.gen, claims: [] } satisfies HeavyFile))
+    await $.clock.sleep(250)
+    if (isDone(asHeavyFile(await readJson($, path), await $.clock.now()))) return true
+  }
+  return false
+}
+
+/** Retries every pending clear; a confirmed one leaves the set. */
+async function clearPending($: Engine) {
+  // Not while a move waits for its claims to be confirmed at the new slot: the old copy is the only one (r6 #1).
+  if (S.isRecordPending) return
+  for (const n of [...S.pendingClears]) {
+    // Never dropped only because it is current again (claim() does not pick a pending slot; code review r5 #2).
+    if (n === S.slot) continue
+    if (await clearHeavy($, n).catch(() => false)) S.pendingClears.delete(n)
+  }
+}
+
+/**
+ * At a (re)load, before a slot is chosen: heavy files naming this session at a slot other than the one its own
+ * session record names are copies left by a move that did not finish (code review r5 #3). Their claims are adopted
+ * (they may still run: r8 #1), the files become pending clears, and the move is pending: the record is not written
+ * until the union is confirmed at the chosen slot, and nothing is emptied before that.
+ */
+async function findStale($: Engine, at: number) {
+  const base = await folder($)
+  if (base === null || S.record === null || !(await $.fs.exists(heavyDir(base)))) return
+  const me = S.record.sessionId
+  const own = (await readSlots($, at)).find(s => s.sessionId === me)?.slot ?? -1
+  for (const en of await $.fs.list(heavyDir(base))) {
+    const m = en.name.match(/^slot-(\d\d)\.json$/)
+    if (!m || Number(m[1]) === own) continue
+    const f = asHeavyFile(await readJson($, heavyFile(base, Number(m[1]))), at)
+    if (f === null || f.sessionId !== me || f.claims.length === 0) continue
+    S.mine = [...S.mine, ...f.claims.filter(c => !S.mine.some(x => x.id === c.id))]
+    S.pendingClears.add(Number(m[1]))
+    S.isRecordPending = true
+  }
+}
+
+/** Whether a new session may take slot `n`: its heavy file is missing, this session's, or holds nothing live (K1). */
+async function heavyReusable($: Engine, n: number, at: number): Promise<boolean> {
+  const base = await folder($)
+  if (base === null || !(await $.fs.exists(heavyFile(base, n)))) return true
+  const entry = (await $.fs.list(heavyDir(base))).find(e => e.name === `slot-${pad(n)}.json`)
+  const f = asHeavyFile(await readJson($, heavyFile(base, n)), at)
+  if (f === null) return at - (entry?.mtimeMs ?? 0) > UNKNOWN_CAP_MS
+  if (S.record !== null && f.sessionId === S.record.sessionId) return true
+  const check = await keyCheck($, at)
+  // Its owner is not live (the slot is being reused), so its claims are judged as an ended owner's.
+  return !f.claims.some(c => holds(c, false, at, S.pace, check, osName()) || waits(c, false, at))
+}
+
+/**
+ * Writes this session's claims to its heavy file and confirms them (M1, L1, N1, O1): only the current incarnation
+ * writes; the file is re-read 250 ms later; a newer owner makes this session stand down to another slot; a stale
+ * write is overwritten again. Up to 3 tries. On the first write for a slot, claims already in the file are adopted.
+ */
+async function flush($: Engine): Promise<boolean> {
+  const base = await folder($)
+  if (base === null || S.record === null) return false
+  const me = S.record.sessionId
+  for (let t = 0; t < 3; t++) {
+    const at = await $.clock.now()
+    // The session slot is not this session's any more (two sessions picked it at once and the other won): move first,
+    // so claims are never published under a slot another session's record names (code review r3 #1).
+    const rec = S.slot >= 0 ? asSlot(await readJson($, slotFile(base, S.slot)), at) : null
+    if (S.slot < 0 || (rec !== null && rec.sessionId !== me)) await claim($, at)
+    if (S.slot < 0) return false
+    const path = heavyFile(base, S.slot)
+    const cur = asHeavyFile(await readJson($, path), at)
+    if (S.heavyGen === 0 && (cur === null || cur.sessionId !== me) && !(await heavyReusable($, S.slot, at))) {
+      // Its former owner holds something again (or the file is unreadable): take another slot (code review r1 #4).
+      S.slot = -1
+      continue
+    }
+    if (S.heavyGen === 0) {
+      if (cur !== null && cur.sessionId === me) {
+        S.heavyGen = cur.gen
+        // Adopt what an earlier incarnation recorded (N1): this one manages their deadlines and liveness now.
+        S.mine = [...cur.claims.filter(c => !S.mine.some(m => m.id === c.id)), ...S.mine]
+      } else {
+        S.heavyGen = (cur?.gen ?? 0) + 1
+      }
+    } else if (cur !== null && cur.sessionId !== me && (cur.gen > S.heavyGen || (cur.gen === S.heavyGen && cur.sessionId < me))) {
+      S.slot = -1
+      S.heavyGen = 0
+      continue
+    }
+    const text = JSON.stringify({ v: 1, sessionId: me, gen: S.heavyGen, claims: S.mine } satisfies HeavyFile)
+    if ((await read($, writerAtom)) !== S.inc) return false
+    await $.fs.write(path, text)
+    await $.clock.sleep(250)
+    const now = await $.clock.now()
+    const back = asHeavyFile(await readJson($, path), now)
+    // Every field must read back as written, not only ids (code review r1 #3); both sides pass the same validator.
+    const want = asHeavyFile(JSON.parse(text), now)
+    if (back !== null && want !== null && back.sessionId === me && back.gen === S.heavyGen && JSON.stringify(back.claims) === JSON.stringify(want.claims)) {
+      await finishMove($)
+      return true
+    }
+    if (back !== null && back.sessionId !== me && (back.gen > S.heavyGen || (back.gen === S.heavyGen && back.sessionId < me))) {
+      S.slot = -1
+      S.heavyGen = 0
+    }
+  }
+  return false
+}
+
+/** Writes, and on failure remembers it for /pace and the band (O3). */
+async function save($: Engine): Promise<boolean> {
+  const ok = await flush($).catch(() => false)
+  const at = await $.clock.now()
+  if (!ok && !S.storageFailed) await note($, 'pacing could not write its record (disk?) · /pace', at, 10 * 60_000)
+  S.storageFailed = !ok
+  return ok
+}
+
+const newClaim = (kind: Claim['kind'], phrase: string, agent: string | null, at: number, deadline: number): Claim => ({
+  id: `${S.inc}-${++S.claimN}`, inc: S.inc, agent, phrase, project: project(), claimAt: at, kind, deadline,
+})
+
+function addWait(phrase: string, agent: string | null, at: number) {
+  const w = S.mine.find(c => c.kind === 'wait' && c.agent === agent)
+  if (w) {
+    S.mine = S.mine.map(c => (c === w ? { ...c, phrase, deadline: at + WAIT_LAPSE_MS, notifiedAt: null } : c))
+  } else if (S.mine.length < CLAIM_CAP) {
+    // At the cap the caller is still refused, only without a place in line (code review r2 #2).
+    S.mine = [...S.mine, { ...newClaim('wait', phrase, agent, at, at + WAIT_LAPSE_MS), since: at, notifiedAt: null }]
+  }
+}
+
+const dropWait = (agent: string | null) => {
+  const had = S.mine.some(c => c.kind === 'wait' && c.agent === agent)
+  S.mine = S.mine.filter(c => !(c.kind === 'wait' && c.agent === agent))
+  return had
+}
+
+/** The computer's CPU now (P4, D7): the keeper's counters when fresh, else a one-second reading; cached 20 s. */
+async function cpuNow($: Engine, at: number): Promise<{ cpu: number | null; source: string }> {
+  if (S.cpuCache !== null && at - S.cpuCache.at <= 20_000) return S.cpuCache
+  let cpu: number | null = null
+  let source = 'unknown'
+  if (S.isWindows && S.keeperState === 'running') {
+    cpu = keeperMachineCpu(S.keeperHistory, S.keeper?.gotAt ?? null, at)
+    if (cpu !== null) source = 'keeper'
+  }
+  for (let t = 0; cpu === null && t < 2; t++) {
+    try {
+      const r = await $.process.run(argv(S.isWindows ? 'cpu-now-windows.ps1' : 'cpu-now-macos.sh'), { timeoutMs: 10_000 })
+      cpu = r.exitCode === 0 ? (S.isWindows ? parseCpuNowWindows(r.stdout) : parseCpuNowMac(r.stdout)) : null
+      if (cpu !== null) source = 'measured'
+    } catch {
+      cpu = null
+    }
+  }
+  S.cpuCache = { at, cpu, source }
+  return S.cpuCache
+}
+
+/** The refusal the model reads; a repeat for the same agent within 2 minutes is one short line (D8). */
+async function refuse($: Engine, phrase: string, agent: string | null, reason: string, at: number): Promise<{ deny: string }> {
+  const key = agent ?? 'main'
+  const last = S.lastRefusal.get(key) ?? 0
+  S.lastRefusal.set(key, at)
+  if (at - S.lastEpisodeAt > 10 * 60_000) $.ui.toast(`chaos-guardian paced ${phrase}: ${reason}`)
+  S.lastEpisodeAt = at
+  await note($, `⏸ paced: ${phrase} waits (${reason}) · /pace`, at, 5 * 60_000)
+  if (at - last < 2 * 60_000) return { deny: `chaos-guardian pacing: ${phrase} still waits (${reason}). ${DONT_POLL}` }
+  return { deny: refusalText(phrase, reason, S.pace.heavySlots) }
+}
+
+type Admission = { id: string } | { deny: string }
+
+/** Decides one heavy call (P2, D5, D7): precheck → claim → confirm and rank → CPU. Runs in the session's queue. */
+function admit($: Engine, phrase: string, agent: string | null, timeoutMs: number): Promise<Admission> {
+  return enqueue(async () => {
+    let at = await $.clock.now()
+    if (at < S.readyAt) {
+      await $.clock.sleep(S.readyAt - at)
+      at = await $.clock.now()
+    }
+    if (S.record === null) return { id: '' }
+    const me = S.record.sessionId
+    const deadline = (from: number) => from + Math.min(FG_MAX_TIMEOUT_MS, Math.max(1_000, timeoutMs)) + FG_SLACK_MS
+    // A session that was asleep (no heartbeat for 2 ticks) may have lost its slot to a takeover meanwhile: it renews
+    // its record and re-reads who owns its heavy file before it admits anything (code review r2 #1).
+    if (at - S.record.heartbeatAt > 2 * TICK_MS) {
+      S.record = { ...S.record, heartbeatAt: at }
+      S.heavyGen = 0
+      S.slot = -1
+      await claim($, at)
+    }
+    S.mine = S.mine.filter(c => c.kind !== 'wait' || at <= c.deadline)
+    if (S.mine.filter(c => c.kind !== 'wait' || c.agent !== agent).length >= CLAIM_CAP) {
+      return refuse($, phrase, agent, `This session already has ${CLAIM_CAP} heavy commands running or waiting`, at)
+    }
+    if (S.allowUntil >= at) {
+      S.allowUntil = 0
+      const c = { ...newClaim('fg', phrase, agent, at, deadline(at)), allowed: true }
+      S.mine = [...S.mine, c]
+      dropWait(agent)
+      if (!(await save($))) {
+        S.mine = S.mine.filter(x => x.id !== c.id)
+        return refuse($, phrase, agent, 'pacing could not record its claim (storage); the user can type /pace off', at)
+      }
+      return { id: c.id }
+    }
+    const os = osName()
+    let check = await keyCheck($, at)
+    const pre = precheck(await seenFiles($, at), me, agent, at, S.pace, check, os)
+    if (!pre.ok) {
+      addWait(phrase, agent, at)
+      await save($)
+      const first = pre.why === 'queue'
+        ? `${pre.ahead} earlier request${pre.ahead > 1 ? 's are' : ' is'} waiting for the heavy slot`
+        : holderText(pre.holders.find(h => !(h.mine && h.claim?.agent === agent && h.claim.kind === 'wait')) ?? pre.holders[0]!, at)
+      return refuse($, phrase, agent, first.charAt(0).toUpperCase() + first.slice(1), at)
+    }
+    const c = newClaim('fg', phrase, agent, at, deadline(at))
+    S.mine = [...S.mine, c]
+    if (!(await save($))) {
+      S.mine = S.mine.filter(x => x.id !== c.id)
+      return refuse($, phrase, agent, 'pacing could not record its claim (storage); the user can type /pace off', at)
+    }
+    const at2 = await $.clock.now()
+    check = await keyCheck($, at2)
+    const hs = holders(await seenFiles($, at2), me, at2, S.pace, check, os)
+    if (rankOf(hs, me, c.id) >= S.pace.heavySlots) {
+      S.mine = S.mine.filter(x => x.id !== c.id)
+      addWait(phrase, agent, at2)
+      await save($)
+      const other = hs.filter(h => h.claim?.id !== c.id).sort((a, b) => (a.claim?.claimAt ?? 0) - (b.claim?.claimAt ?? 0))[0]
+      const why = other ? holderText(other, at2) : 'another heavy command started at the same moment'
+      return refuse($, phrase, agent, why.charAt(0).toUpperCase() + why.slice(1), at2)
+    }
+    const cpu = await cpuNow($, at2)
+    if (cpu.cpu !== null && cpu.cpu >= S.pace.pacingCpu) {
+      S.mine = S.mine.filter(x => x.id !== c.id)
+      addWait(phrase, agent, at2)
+      await save($)
+      return refuse($, phrase, agent, `The computer's CPU is at ${Math.round(cpu.cpu)}% (pacing limit ${S.pace.pacingCpu}%)`, at2)
+    }
+    if (dropWait(agent)) await save($)
+    S.lastRefusal.delete(agent ?? 'main')
+    return { id: c.id }
+  })
+}
+
+/** Reads the process table for background checks: a fresh shared snapshot (< 60 s), else one cheap listing. */
+async function procTable($: Engine, at: number): Promise<Proc[] | null> {
+  const snap = await readSnapshot($, at)
+  if (snap !== null && at - snap.at < 60_000) return snap.procs
+  const t0 = await $.clock.now()
+  const got = await runSampler($, S.isWindows ? 'procs-windows.ps1' : 'macos.sh')
+  S.bgCost = { wallMs: (await $.clock.now()) - t0, at }
+  return got?.raw.procs ?? null
+}
+
+/** A call ended: release its claim, or turn it into a background claim bound to its processes (D3). */
+function finishCall($: Engine, id: string, inc: string, taskId: string | null) {
+  void (async () => {
+    S.inFlight.delete(id)
+    const at = await $.clock.now()
+    if ((await read($, writerAtom)) !== inc) {
+      // An older incarnation may not write (N1): the current writer applies this.
+      const signal: PaceSignal = taskId === null ? { kind: 'release', id } : { kind: 'convert', id, taskId, at }
+      await update($, signalsAtom, (all: PaceSignal[]) => [...all, signal].slice(-64))
+      return
+    }
+    await enqueue(async () => {
+      if (taskId === null) {
+        S.mine = S.mine.filter(c => c.id !== id)
+      } else {
+        const c = S.mine.find(x => x.id === id)
+        if (c === undefined) return
+        const procs = S.root !== null ? await procTable($, at) : null
+        const keys = procs !== null && S.root !== null ? newDescendants(procs, S.root, c.claimAt) : []
+        const bg: Claim = { ...c, kind: 'bg', taskId: /^[A-Za-z0-9_-]{1,64}$/.test(taskId) ? taskId : undefined, convertedAt: at, keys, deadline: 0,
+          seenAliveAt: keys.length > 0 ? at : null, unknownSince: keys.length > 0 ? null : at }
+        S.mine = S.mine.map(x => (x.id === id ? bg : x))
+      }
+      await save($)
+    })
+  })().catch(() => undefined)
+}
+
+/** Releases this session's background claims whose task the engine reports finished (D3, E4). */
+function releaseTasks($: Engine, taskIds: string[]) {
+  if (taskIds.length === 0) return
+  void enqueue(async () => {
+    const before = S.mine.length
+    S.mine = S.mine.filter(c => !(c.kind === 'bg' && c.taskId !== undefined && taskIds.includes(c.taskId)))
+    if (S.mine.length !== before) await save($)
+  }).catch(() => undefined)
+}
+
+/** The pacing part of every tick: signals, deadlines, background liveness, wait tickets, notification, heal. */
+async function paceTick($: Engine, at: number) {
+  if (!S.pacing || S.record === null || at < S.readyAt) return
+  await enqueue(async () => {
+    // Drained in one update, so a signal appended meanwhile is never cleared unread (code review r1 #6).
+    let signals: PaceSignal[] = []
+    if ((await read($, signalsAtom)).length > 0) {
+      await update($, signalsAtom, (all: PaceSignal[]) => {
+        signals = all
+        return []
+      })
+    }
+    if (signals.length > 0) {
+      for (const s of signals) {
+        if (s.kind === 'release') S.mine = S.mine.filter(c => c.id !== s.id)
+        else S.mine = S.mine.map(c => (c.id === s.id ? { ...c, kind: 'bg', taskId: s.taskId ?? undefined, convertedAt: s.at, keys: [], deadline: 0, unknownSince: s.at } : c))
+      }
+    }
+    const os = osName()
+    // Foreground: a call still in flight here is renewed; one this incarnation does not track is unknown after its
+    // deadline (adopted after a reload, or its hook lost): it becomes a background claim of unknown liveness.
+    S.mine = S.mine.map(c => {
+      if (c.kind !== 'fg') return c
+      if (S.inFlight.has(c.id)) return { ...c, deadline: Math.max(c.deadline, at + FG_SLACK_MS) }
+      return at > c.deadline ? { ...c, kind: 'bg', convertedAt: c.deadline, keys: [], deadline: 0, unknownSince: c.deadline } : c
+    })
+    const bg = S.mine.filter(c => c.kind === 'bg')
+    if (bg.length > 0) {
+      const slow = S.bgCost !== null && S.bgCost.wallMs > 3_000
+      S.bgTick++
+      const due = S.bgTick % (slow ? 4 : 2) === 0
+      const procs = due ? await procTable($, at) : null
+      const kept: Claim[] = []
+      for (const c of S.mine) {
+        if (c.kind !== 'bg') {
+          kept.push(c)
+          continue
+        }
+        const next = due ? updateBackground(c, procs, at, S.pace, os) : (c.unknownSince != null && at > c.unknownSince + Math.min(S.pace.backgroundHoldMs, UNKNOWN_CAP_MS) ? null : c)
+        if (next !== null) kept.push(next)
+        else if (c.unknownSince != null) {
+          $.ui.toast(`chaos-guardian: released the heavy slot of ${c.phrase} after ${minutes(at - c.unknownSince)} without proof it ended; heavy work may overlap it`)
+          await note($, `heavy slot: released ${c.phrase} without proof it ended`, at, 10 * 60_000)
+        }
+      }
+      S.mine = kept
+    }
+    // Wait tickets: lapse, then offer the slot to this session's oldest waiter when it is first in line (D5, E6).
+    S.mine = S.mine.filter(c => c.kind !== 'wait' || at <= c.deadline)
+    const mineWaiting = S.mine.filter(c => c.kind === 'wait' && (c.notifiedAt === null || c.notifiedAt === undefined))
+    if (mineWaiting.length > 0) {
+      const files = await seenFiles($, at)
+      const check = await keyCheck($, at)
+      const used = holders(files, S.record!.sessionId, at, S.pace, check, os).reduce((s, h) => s + h.weight, 0)
+      const queue = waiters(files, at)
+      const free = S.pace.heavySlots - used
+      for (const w of queue.slice(0, Math.max(0, free))) {
+        if (w.sessionId !== S.record!.sessionId) continue
+        S.mine = S.mine.map(c => (c.id === w.claim.id ? { ...c, notifiedAt: at } : c))
+        $.ui.toast(`chaos-guardian: the heavy slot is free; ${w.claim.phrase} can run now`)
+        await note($, `▶ heavy slot free: ${w.claim.phrase} can run now`, at, 2 * 60_000)
+        await $.session
+          .append({ message: { type: 'user', content: [{ type: 'text', text: `chaos-guardian pacing: the heavy slot is free now; you may run ${w.claim.phrase} (it was refused earlier).` }] } })
+          .catch(() => undefined)
+      }
+    }
+    if (S.pendingClears.size > 0) await clearPending($)
+    // A live owner rewrites its claims every tick, so a torn write heals (E2). Nothing to write when there are none
+    // and the file was never made.
+    if (S.mine.length > 0 || S.heavyGen > 0) await save($)
+  })
+}
+
+async function paceReport($: Engine, at: number): Promise<string> {
+  if (!S.pacing) return 'Pacing is off (settings › pacing).'
+  const files = await seenFiles($, at)
+  const check = await keyCheck($, at)
+  const hs = holders(files, S.record?.sessionId ?? '', at, S.pace, check, osName())
+  const queue = waiters(files, at)
+  const cpu = S.cpuCache
+  const lines = [
+    `Pacing: ${S.isPaceOff ? 'OFF for this session (/pace on)' : 'on'} · ${S.pace.heavySlots} heavy command${S.pace.heavySlots > 1 ? 's' : ''} at a time · CPU limit ${S.pace.pacingCpu}%${S.allowUntil >= at ? ' · next heavy command allowed (/pace allow)' : ''}`,
+    `CPU: ${cpu ? `${pct(cpu.cpu)} (${cpu.source}, ${minutes(at - cpu.at)} ago)` : 'not read yet'}${S.bgCost ? ` · background check ${(S.bgCost.wallMs / 1000).toFixed(1)} s` : ''}`,
+    hs.length === 0 ? 'Heavy slot: free' : 'Heavy slot:',
+    ...hs.map(h => `  ${h.mine && h.claim ? h.claim.id.slice(-6).padEnd(7) : '       '}${holderText(h, at)}${h.claim?.unknownSince != null ? ' (not known whether it still runs)' : ''}`),
+    ...(queue.length > 0 ? ['Waiting:', ...queue.map(w => `  ${w.project}: ${w.claim.phrase}, since ${minutesSince(at, w.claim.since ?? w.claim.claimAt)} min${w.claim.notifiedAt ? ' (offered the slot)' : ''}`)] : []),
+    S.storageFailed ? '⚠ pacing could not write its record; heavy commands are refused until it can (or /pace off).' : '',
+    'Commands: /pace allow (next heavy command skips the checks once) · /pace off|on · /pace release <id> (free a hold of this session)',
+  ]
+  return lines.filter(Boolean).join('\n')
+}
+
+async function paceCommand($: Engine, args: string): Promise<string> {
+  const at = await $.clock.now()
+  const [word, arg] = args.trim().split(/\s+/)
+  switch ((word ?? '').toLowerCase()) {
+    case 'allow':
+      S.allowUntil = at + ALLOW_MS
+      return 'The next heavy command of this session (within 10 minutes) skips the pacing checks once. It still counts as running, so others wait for it.'
+    case 'off':
+      S.isPaceOff = true
+      return 'Pacing is off for this session until it ends (/pace on to turn it back on). Other sessions still pace among themselves.'
+    case 'on':
+      S.isPaceOff = false
+      return 'Pacing is on for this session.'
+    case 'release': {
+      const id = (arg ?? '').trim()
+      const c = S.mine.find(x => x.kind !== 'wait' && x.id.endsWith(id) && id.length >= 4)
+      if (!c) return `No hold ${id || '(none given)'} in this session. /pace lists the ids; another session's hold is released in that session.`
+      await enqueue(async () => {
+        S.mine = S.mine.filter(x => x.id !== c.id)
+        await save($)
+      })
+      await journal($, [{ at, action: 'pace-release', name: c.phrase, pid: 0, mem: 0, reason: 'released with /pace release', result: 'released' }], true)
+      return `Released the heavy slot held by ${c.phrase} (${minutesSince(at, c.claimAt)} min).`
+    }
+    default:
+      return paceReport($, at)
   }
 }
 
@@ -466,7 +1048,16 @@ async function loadReport($: Engine) {
     approx ? '≈ = sampled processes only: work that started and ended between checks is not in that session’s figure.' : '',
     keeper,
     snap.alert ? `⚠ ${snap.alert.cpu ? 'CPU' : 'memory'} at ${S.cfg.threshold}% or more since ${minutes(at - snap.alert.since)} ago` : '',
+    await heavyLine($, at),
   ].filter(Boolean).join('\n')
+}
+
+/** One line for /load: who holds the heavy slot. */
+async function heavyLine($: Engine, at: number): Promise<string> {
+  if (!S.pacing) return ''
+  const hs = holders(await seenFiles($, at), S.record?.sessionId ?? '', at, S.pace, await keyCheck($, at), osName())
+  if (hs.length === 0) return 'Heavy slot: free (/pace)'
+  return `Heavy slot: ${hs.map(h => (h.claim === null ? `${h.project || '?'} (unreadable record)` : `${h.mine ? 'this session' : h.project} (${h.claim.phrase}, ${minutesSince(at, h.claim.claimAt)} min)`)).join('; ')} · /pace`
 }
 
 async function guardianReport($: Engine) {
@@ -524,25 +1115,49 @@ export const register: Register = (on, options) => {
     sustainedMs: Math.max(2, Number(options.sustainedMinutes ?? 10) || 10) * 60_000,
     protectedNames: parseProtected(String(options.protectedNames ?? '')),
   }
+  S.pacing = options.pacing !== false
+  S.pace = {
+    heavySlots: Math.min(4, Math.max(1, Math.round(Number(options.heavySlots ?? 1) || 1))),
+    pacingCpu: Math.min(100, Math.max(50, Number(options.pacingCpu ?? 85) || 85)),
+    backgroundHoldMs: Math.min(120, Math.max(5, Number(options.backgroundHoldMinutes ?? 60) || 60)) * 60_000,
+  }
+  S.heavyList = parseHeavyList(typeof options.heavyCommands === 'string' && options.heavyCommands.trim() ? options.heavyCommands : DEFAULT_HEAVY)
 
   on('session.start', async ($, e, next) => {
     const result = await next(e)
-    if (!e.isInteractive) return result
     $root = $.plugin.root
     S.isWindows = (await $.session.machine()).sysname !== 'Darwin'
+    S.isInteractive = e.isInteractive
     const at = await $.clock.now()
+    // A new incarnation (start or reload): it alone writes from now on; older code hands its results over (N1).
+    S.inc = `${at.toString(36)}${Math.floor(Math.random() * 36 ** 4).toString(36)}`
+    S.readyAt = at + 2_000
+    await update($, writerAtom, () => S.inc)
+    if (!e.isInteractive && !S.pacing) return result
     const sessionId = await $.session.id()
     S.record = { v: 1, sessionId, name: baseName(e.cwd), cwd: e.cwd, rootPid: null, rootCreated: null, startedAt: at, heartbeatAt: at, tree: [], load: null }
-    for (const name of ['load', 'guardian']) {
-      await $.command.register(
-        name === 'load'
-          ? { name: 'load', description: 'chaos-guardian: CPU and memory of every open Claude Code session' }
-          : { name: 'guardian', description: 'chaos-guardian: idle processes in this session and recent closes', argumentHint: '[close <id>]' },
-      )
+    if (e.isInteractive) {
+      for (const name of ['load', 'guardian', 'pace']) {
+        await $.command.register(
+          name === 'load'
+            ? { name: 'load', description: 'chaos-guardian: CPU and memory of every open Claude Code session' }
+            : name === 'guardian'
+              ? { name: 'guardian', description: 'chaos-guardian: idle processes in this session and recent closes', argumentHint: '[close <id>]' }
+              : { name: 'pace', description: 'chaos-guardian: who holds the heavy slot; let one heavy command through', argumentHint: '[allow|off|on|release <id>]' },
+        )
+      }
     }
+    if (S.pacing) await findStale($, at).catch(() => undefined)
     await claim($, at)
-    await discoverRoot($)
-    startKeeper($)
+    // Adopted copies: publish their union at the chosen slot now; the record follows once it is confirmed.
+    if (S.isRecordPending) void enqueue(() => save($)).catch(() => undefined)
+    if (e.isInteractive) {
+      await discoverRoot($)
+      startKeeper($)
+    } else {
+      // A headless session paces only; its root is looked for in the background (background claims need it).
+      void discoverRoot($).catch(() => undefined)
+    }
     $.clock.after(1_000, () => safeTick($))
     $.clock.every(TICK_MS, () => safeTick($))
     return result
@@ -552,9 +1167,73 @@ export const register: Register = (on, options) => {
     if (S.record !== null && e.reason !== 'clear') {
       S.record = { ...S.record, endedAt: await $.clock.now() }
       await writeSlot($).catch(() => undefined)
+      // Foreground calls and places in line end with the session; background runs may outlive it (D3).
+      if (S.mine.some(c => c.kind !== 'bg')) {
+        S.mine = S.mine.filter(c => c.kind === 'bg')
+        await flush($).catch(() => false)
+      }
+      await clearPending($).catch(() => undefined)
     }
     return next(e)
   })
+
+  // Pacing (0.2.0): every Bash and PowerShell call of the main loop and of sub-agents passes here.
+  on('tool.call', async ($, e, next) => {
+    // TaskOutput is the name in older builds; GetTask and TaskStop in this one.
+    const tool: string = e.tool
+    if (tool === 'GetTask' || tool === 'TaskStop' || tool === 'TaskOutput') {
+      const ran = await next(e)
+      const input = e as unknown as { taskId?: string; task_id?: string; shell_id?: string }
+      const id = input.taskId ?? input.task_id ?? input.shell_id
+      if (ran.deny === undefined && typeof id === 'string') {
+        const isOver = e.tool === 'TaskStop' ? ran.isError !== true : isTaskOver(ran.result, ran.text)
+        if (isOver) releaseTasks($, [id])
+      }
+      return ran
+    }
+    if (e.tool !== 'Bash' && e.tool !== 'PowerShell') return next(e)
+    if (!S.pacing || S.isPaceOff || S.record === null) return next(e)
+    const input = e as unknown as { command?: unknown; timeout?: unknown }
+    const command = typeof input.command === 'string' ? input.command : ''
+    const phrase = heavyPhrase(command, (e.tool === 'Bash' ? 'bash' : 'powershell') as Shell, S.heavyList)
+    if (phrase === null) return next(e)
+    const agent = typeof e.agentId === 'string' ? e.agentId : null
+    const timeout = typeof input.timeout === 'number' && input.timeout > 0 ? input.timeout : FG_DEFAULT_TIMEOUT_MS
+    // A failure before the command runs refuses it, as a storage failure does (O3; code review r1 #2): heavy work
+    // never starts unrecorded. /pace off is the way out if pacing itself is broken.
+    const got = await admit($, phrase, agent, timeout).catch(
+      (): Admission => ({ deny: `chaos-guardian pacing: ${phrase} was not started: pacing failed to check the heavy slot. Carry on with other work and try again later; the user can type /pace allow or /pace off.` }),
+    )
+    if ('deny' in got) return { deny: got.deny }
+    if (got.id === '') return next(e)
+    const inc = S.inc
+    S.inFlight.add(got.id)
+    let ran
+    try {
+      ran = await next(e)
+    } catch (err) {
+      finishCall($, got.id, inc, null)
+      throw err
+    }
+    const result = ran.deny === undefined ? (ran.result as { backgroundTaskId?: unknown } | undefined) : undefined
+    const taskId = typeof result?.backgroundTaskId === 'string' ? result.backgroundTaskId : null
+    finishCall($, got.id, inc, taskId)
+    return ran
+  }).catch(($, e, next) =>
+    // Once the command ran, next(e) replays what that call settled to (nothing runs twice). A failure before it ran
+    // refuses it: a Bash/PowerShell call that pacing could not check is not started unrecorded (code review r1 #1, #2).
+    next.called || (e.tool !== 'Bash' && e.tool !== 'PowerShell')
+      ? next(e)
+      : { deny: 'chaos-guardian pacing failed to check this command, so it was not started. Try again later; the user can type /pace off.' },
+  )
+
+  // A background task's notification: the claims of the tasks it reports finished end (D3).
+  on('prompt.submit', async ($, e, next) => {
+    if (e.origin?.kind === 'task-notification' && S.pacing) releaseTasks($, finishedTasks(e.text))
+    return next(e)
+  })
+
+  on('command.run', { command: 'pace' }, async ($, e) => ({ text: await paceCommand($, e.args) }))
 
   on('command.run', { command: 'load' }, async $ => ({ text: await loadReport($) }))
 
@@ -583,6 +1262,8 @@ export const register: Register = (on, options) => {
     if (flags.length > 0) {
       rows.push({ text: `⚠ ${flags.length} idle process${flags.length > 1 ? 'es' : ''} holding ${bytes(flags.reduce((s, f) => s + f.mem, 0))} · /guardian`, warn: true })
     }
+    const now = await $.clock.now()
+    for (const n of await read($, paceAtom)) if (n.until > now) rows.push({ text: n.text, warn: n.text.startsWith('⏸') || n.text.startsWith('heavy slot: released') || n.text.startsWith('pacing could not') })
     if (S.showOthers) {
       for (const o of others) rows.push({ text: `  ${o.name}: CPU ${pct(o.load?.cpu ?? null)} · mem ${o.load ? bytes(o.load.mem) : 'n/a'}`, warn: false })
     }

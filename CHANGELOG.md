@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.0 (2026-11-29)
+
+Pacing: heavy commands take turns, so parallel sessions stop overloading the computer.
+
+- **One heavy command at a time, across every session and sub-agent.** Tests, builds, lint, type checks,
+  `codex exec` and `git push` (the list is a setting) wait for each other. A refused command is not run; Claude
+  reads who holds the slot, or the CPU figure, and is told to carry on with other work rather than poll. The
+  first waiter is told when the slot frees. On by default; setting **Pacing**.
+- **CPU limit.** A heavy command also waits while the computer's CPU is at 85 % or more (setting). On Windows
+  the job keeper now reads the computer's CPU counters too, so this costs no extra run.
+- **Background runs hold the slot** until their task ends (task notification, `GetTask`, `TaskStop`), followed
+  by their processes, with a hold of 60 minutes (setting) when they can't be followed.
+- `/pace`: who holds the slot and who waits; `/pace allow` (one command through), `/pace off|on`,
+  `/pace release <id>`. `/load` gains a *Heavy slot* line.
+- **Fix: a new session's CPU showed n/a until its second check.** A session that started between two checks
+  now counts from its first job reading.
+- Headless sessions (`claude -p`) pace too, without the row or the job keeper.
+
 ## 0.1.1 (2026-11-29)
 
 Sessions were under-counted, often by more than half.

@@ -1,7 +1,7 @@
 {
   "name": "chaos-guardian",
-  "version": "0.1.1",
-  "description": "See how much CPU and memory each Claude Code session takes, get warned when the computer stays overloaded, and, with the opt-in guardian, close processes that ended sessions left behind.",
+  "version": "0.2.0",
+  "description": "See how much CPU and memory each Claude Code session takes, let heavy commands (tests, builds) take turns across sessions so the computer is not overloaded, and, with the opt-in guardian, close processes that ended sessions left behind.",
   "author": { "name": "SkillEra IO, LLC", "url": "https://skillera.io" },
   "license": "MIT",
   "types": "./types/index.d.ts",
@@ -29,6 +29,36 @@
       "title": "Count every process (Windows)",
       "description": "Put this session's Claude process in a Windows job object that only counts (no limits), so CPU from short commands and from processes whose shell exited is included. Costs one small PowerShell helper (~80 MB) per session. Off: sampled processes only, shown as ≈.",
       "default": true
+    },
+    "pacing": {
+      "type": "boolean",
+      "title": "Pacing",
+      "description": "Refuse a heavy command (tests, builds, lint, git push…) with a reason when another Claude session or sub-agent is already running one, or when the computer's CPU is high. Claude is told to carry on with other work and gets a note when the slot is free. /pace allow lets one through.",
+      "default": true
+    },
+    "pacingCpu": {
+      "type": "number",
+      "title": "Pacing CPU limit (%)",
+      "description": "A heavy command does not start while the computer's CPU is at or above this share (50 to 100).",
+      "default": 85
+    },
+    "heavySlots": {
+      "type": "number",
+      "title": "Heavy commands at once",
+      "description": "How many heavy commands may run at the same time across all Claude sessions on this computer (1 to 4).",
+      "default": 1
+    },
+    "heavyCommands": {
+      "type": "string",
+      "title": "Heavy commands",
+      "description": "Comma-separated commands that count as heavy, matched at the start of each part of a command line (npm/pnpm/yarn scripts by name, `npx` and paths ignored).",
+      "default": "vitest, jest, mocha, pytest, playwright test, npm test, npm run test, pnpm test, yarn test, bun test, cargo test, go test, dotnet test, mvn test, gradle test, gradlew test, stryker, npm run build, pnpm build, yarn build, next build, vite build, tsc, webpack, cargo build, dotnet build, mvn package, gradle build, gradlew build, docker build, docker buildx build, docker compose build, eslint, npm run lint, codex exec, git push"
+    },
+    "backgroundHoldMinutes": {
+      "type": "number",
+      "title": "Background hold (minutes)",
+      "description": "How long a heavy command in the background keeps the slot when chaos-guardian cannot tell whether it still runs (5 to 120). While its processes are seen running, it keeps the slot.",
+      "default": 60
     },
     "guardian": {
       "type": "boolean",
