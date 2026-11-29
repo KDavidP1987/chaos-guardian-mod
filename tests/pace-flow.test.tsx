@@ -7,6 +7,8 @@ import type { Claim, HeavyFile, Slot } from '../types'
 const BASE = '/home/me/.claude/chaos-guardian'
 const MIN = 60_000
 const T0 = 1_800_000_000_000
+/** 0.3 slot rules, pinned: one slot and no run-alongside on spare CPU (0.4 defaults are 2–6 slots and 60%). */
+const ONE_SLOT = { options: { heavySlots: 1, headroomCpu: 0 } }
 const ft = (ms: number) => String((ms + 11_644_473_600_000) * 10_000)
 // Loosely typed: the tool union is too large for a literal Bash input to check quickly.
 const call = ($: any, input: Record<string, unknown>): Promise<any> => $.tool.call(input)
@@ -111,7 +113,7 @@ async function start($: any, clock: { advance(ms: number): Promise<void> }) {
   await clock.advance(2_500)
 }
 
-test('another session holds the heavy slot: the heavy command is refused with the reason; a light one runs', async ($, on) => {
+test('another session holds the heavy slot: the heavy command is refused with the reason; a light one runs', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const ran: string[] = []
@@ -139,7 +141,7 @@ test('another session holds the heavy slot: the heavy command is refused with th
   expect(String((again as { deny?: string; text?: string }).deny ?? (again as { text?: string }).text)).toContain('still waits')
 })
 
-test('a free slot: the command runs, holds the slot while it runs, and releases it after', async ($, on) => {
+test('a free slot: the command runs, holds the slot while it runs, and releases it after', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const ran: string[] = []
@@ -162,7 +164,7 @@ test('a free slot: the command runs, holds the slot while it runs, and releases 
   expect(runs.filter(s => s === 'cpu-now-windows.ps1').length).toBe(2)
 })
 
-test('CPU over the limit: refused with the figure; /pace allow lets the next one through once', async ($, on) => {
+test('CPU over the limit: refused with the figure; /pace allow lets the next one through once', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const ran: string[] = []
@@ -184,7 +186,7 @@ test('CPU over the limit: refused with the figure; /pace allow lets the next one
   expect(ran.length).toBe(1)
 })
 
-test('sub-agents: two heavy commands of one session do not run together; the second is refused', async ($, on) => {
+test('sub-agents: two heavy commands of one session do not run together; the second is refused', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const clock = mock.clock(on, { now: T0 })
@@ -213,7 +215,7 @@ test('sub-agents: two heavy commands of one session do not run together; the sec
   expect(rows).toContain('the heavy slot is free now')
 })
 
-test('background run: the claim stays after the call returns and ends with the task notification', async ($, on) => {
+test('background run: the claim stays after the call returns and ends with the task notification', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const ran: string[] = []
@@ -230,7 +232,7 @@ test('background run: the claim stays after the call returns and ends with the t
   expect(mine(files)!.claims).toEqual([])
 })
 
-test('many waiting sub-agents: places in line stop at the cap; the record stays valid and every caller is refused', async ($, on) => {
+test('many waiting sub-agents: places in line stop at the cap; the record stays valid and every caller is refused', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const ran: string[] = []
@@ -250,7 +252,7 @@ test('many waiting sub-agents: places in line stop at the cap; the record stays 
   expect(f.claims.every(c => c.kind === 'wait')).toBe(true)
 })
 
-test('two sessions picked one slot: the loser moves with its running claim and leaves no copy behind', async ($, on) => {
+test('two sessions picked one slot: the loser moves with its running claim and leaves no copy behind', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const clock = mock.clock(on, { now: T0 })
@@ -282,7 +284,7 @@ test('two sessions picked one slot: the loser moves with its running claim and l
   expect(heavy(0)?.claims ?? []).toEqual([])
 })
 
-test('a move whose clear of the old file fails: retried each tick until confirmed empty', async ($, on) => {
+test('a move whose clear of the old file fails: retried each tick until confirmed empty', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const clock = mock.clock(on, { now: T0 })
@@ -313,7 +315,7 @@ test('a move whose clear of the old file fails: retried each tick until confirme
   await settle(clock, running)
 })
 
-test('a move whose publish at the new slot fails: the old copy stays and the record does not move until it succeeds', async ($, on) => {
+test('a move whose publish at the new slot fails: the old copy stays and the record does not move until it succeeds', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const clock = mock.clock(on, { now: T0 })
@@ -346,7 +348,7 @@ test('a move whose publish at the new slot fails: the old copy stays and the rec
   await settle(clock, running)
 })
 
-test('a move whose new session record cannot be written: the old copy stays until the record reads back', async ($, on) => {
+test('a move whose new session record cannot be written: the old copy stays until the record reads back', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const clock = mock.clock(on, { now: T0 })
@@ -377,7 +379,7 @@ test('a move whose new session record cannot be written: the old copy stays unti
   await settle(clock, running)
 })
 
-test('after a reload: a copy of this session’s claims left at another slot is found and cleared; another’s unreadable file is left alone', async ($, on) => {
+test('after a reload: a copy of this session’s claims left at another slot is found and cleared; another’s unreadable file is left alone', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const clock = mock.clock(on, { now: T0 })
@@ -393,7 +395,7 @@ test('after a reload: a copy of this session’s claims left at another slot is 
   expect(files.get(`${BASE}/heavy/slot-03.json`)).toBe('{"v":1,"sessionId":"oth')
 })
 
-test('reload mid-move (copies at 00 and 02, no record, 01 free): the claims are adopted and published at 01 before any copy is emptied', async ($, on) => {
+test('reload mid-move (copies at 00 and 02, no record, 01 free): the claims are adopted and published at 01 before any copy is emptied', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const clock = mock.clock(on, { now: T0 })
@@ -427,7 +429,7 @@ test('pacing off in settings: heavy commands are never checked', { options: { pa
   expect(runs.includes('cpu-now-windows.ps1')).toBe(false)
 })
 
-test('an ended session’s foreground claim does not block after its deadline', async ($, on) => {
+test('an ended session’s foreground claim does not block after its deadline', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const ran: string[] = []
@@ -441,7 +443,7 @@ test('an ended session’s foreground claim does not block after its deadline', 
   expect(ran).toEqual(['npx vitest run'])
 })
 
-test('pacing cannot read the heavy files: the heavy command is refused, never run unrecorded; /pace off lets it run', async ($, on) => {
+test('pacing cannot read the heavy files: the heavy command is refused, never run unrecorded; /pace off lets it run', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const ran: string[] = []
@@ -464,7 +466,7 @@ test('pacing cannot read the heavy files: the heavy command is refused, never ru
 
 // ── 0.3: no standstill (PLAN.md › C13) ──────────────────────────────────────────────────────────────────────────
 
-test('11-29 replay: a sub-agent’s background run that ends with the agent is released when the agent ends, not held for an hour', async ($, on) => {
+test('11-29 replay: a sub-agent’s background run that ends with the agent is released when the agent ends, not held for an hour', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const clock = mock.clock(on, { now: T0 })
@@ -482,7 +484,7 @@ test('11-29 replay: a sub-agent’s background run that ends with the agent is r
   expect(mine(files)!.claims).toEqual([])
 })
 
-test('Stop list: a background claim whose task is not running in the main loop’s Stop list is released; a running one stays', async ($, on) => {
+test('Stop list: a background claim whose task is not running in the main loop’s Stop list is released; a running one stays', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const ran: string[] = []
@@ -503,7 +505,7 @@ test('Stop list: a background claim whose task is not running in the main loop�
   expect(mine(files)!.claims).toEqual([])
 })
 
-test('wake-up: an idle session refused earlier gets a turn of its own when the slot frees; a busy one gets a note only', async ($, on) => {
+test('wake-up: an idle session refused earlier gets a turn of its own when the slot frees; a busy one gets a note only', ONE_SLOT, async ($, on) => {
   SUBMITTED.length = 0
   const files = new Map<string, string>()
   const runs: string[] = []
@@ -533,7 +535,7 @@ test('wake-up: an idle session refused earlier gets a turn of its own when the s
   expect(JSON.stringify(session.appended())).not.toContain('the heavy slot is free now')
 })
 
-test('wake-up off for a busy session: the slot is offered with a note at its next request, no new turn', async ($, on) => {
+test('wake-up off for a busy session: the slot is offered with a note at its next request, no new turn', ONE_SLOT, async ($, on) => {
   SUBMITTED.length = 0
   const files = new Map<string, string>()
   const runs: string[] = []
@@ -562,7 +564,7 @@ test('wake-up off for a busy session: the slot is offered with a note at its nex
   expect(SUBMITTED.filter(t => t.includes('the heavy slot is free now')).length).toBe(1)
 })
 
-test('/pace release from another session: the owner is asked through its request file and honours it', async ($, on) => {
+test('/pace release from another session: the owner is asked through its request file and honours it', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const ran: string[] = []
@@ -597,7 +599,7 @@ test('/pace release from another session: the owner is asked through its request
   expect(files.get(`${BASE}/heavy/release-me-session-${id}.json`)).toBe('{}')
 })
 
-test('an aborted turn records the session idle at once (no tick needed)', async ($, on) => {
+test('an aborted turn records the session idle at once (no tick needed)', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const clock = mock.clock(on, { now: T0 })
@@ -614,7 +616,7 @@ test('an aborted turn records the session idle at once (no tick needed)', async 
   expect(record()?.busy).toBe(false)
 })
 
-test('a rejected wake-up is not recorded as sent: the offer turns quiet and the note is appended', async ($, on) => {
+test('a rejected wake-up is not recorded as sent: the offer turns quiet and the note is appended', ONE_SLOT, async ($, on) => {
   SUBMITTED.length = 0
   SUBMIT.fails = true
   try {
@@ -638,7 +640,7 @@ test('a rejected wake-up is not recorded as sent: the offer turns quiet and the 
   }
 })
 
-test('after a reload: an offer left `sending` is never submitted again; the note is appended and it ends after 3 min', async ($, on) => {
+test('after a reload: an offer left `sending` is never submitted again; the note is appended and it ends after 3 min', ONE_SLOT, async ($, on) => {
   SUBMITTED.length = 0
   const files = new Map<string, string>()
   const runs: string[] = []
@@ -659,7 +661,7 @@ test('after a reload: an offer left `sending` is never submitted again; the note
   expect(offers()).toEqual([])
 })
 
-test('a sub-agent that ends before its background run is converted leaves no claim (agent end first)', async ($, on) => {
+test('a sub-agent that ends before its background run is converted leaves no claim (agent end first)', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const clock = mock.clock(on, { now: T0 })
@@ -675,7 +677,7 @@ test('a sub-agent that ends before its background run is converted leaves no cla
   expect(mine(files)!.claims).toEqual([])
 })
 
-test('Stop list taken just after a conversion: the claim is kept (it may be newer than the list)', async ($, on) => {
+test('Stop list taken just after a conversion: the claim is kept (it may be newer than the list)', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const clock = mock.clock(on, { now: T0 })
@@ -690,7 +692,7 @@ test('Stop list taken just after a conversion: the claim is kept (it may be newe
 
 // ── 0.3: memory guard (C5–C8) ──
 
-test('commit over the limit: heavy refused with the figure, light runs; /pace allow passes; the band shows commit', async ($, on) => {
+test('commit over the limit: heavy refused with the figure, light runs; /pace allow passes; the band shows commit', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const ran: string[] = []
@@ -719,7 +721,7 @@ test('commit over the limit: heavy refused with the figure, light runs; /pace al
   }
 })
 
-test('commit: no reading lets the command run; 79% runs; the wait is not offered until commit is 5 under', async ($, on) => {
+test('commit: no reading lets the command run; 79% runs; the wait is not offered until commit is 5 under', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const ran: string[] = []
@@ -805,7 +807,7 @@ test('Node cap: a heavy Node command runs with the cap; a light one and an alrea
 
 // ── 0.3: crash log (C1–C3) ──
 
-test('crash log: RUN is on disk before the command runs; END, EDIT, TURN-END, CLEAN-END; secrets masked', async ($, on) => {
+test('crash log: RUN is on disk before the command runs; END, EDIT, TURN-END, CLEAN-END; secrets masked', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const clock = mock.clock(on, { now: T0 })
@@ -837,7 +839,7 @@ test('crash log: RUN is on disk before the command runs; END, EDIT, TURN-END, CL
   expect(logsOf(files)[0]![1].trimEnd().split('\n').pop()).toContain('CLEAN-END prompt_input_exit')
 })
 
-test('crash log: the next session reports an earlier crash once, with what was running; a clean log is not reported', async ($, on) => {
+test('crash log: the next session reports an earlier crash once, with what was running; a clean log is not reported', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   // 20 minutes after the old logs were last written (their pid is unknown, so older than 10 minutes counts).
@@ -863,7 +865,7 @@ test('crash log: the next session reports an earlier crash once, with what was r
   expect(files.has(`${dir}/crashed-one.aaa1.recovered`)).toBe(true)
 })
 
-test('crash log: a command right after session.start already finds its RUN line on disk (code review r1 #1)', async ($, on) => {
+test('crash log: a command right after session.start already finds its RUN line on disk (code review r1 #1)', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const clock = mock.clock(on, { now: T0 })
   engine(on, files, [])
@@ -877,7 +879,7 @@ test('crash log: a command right after session.start already finds its RUN line 
   expect(seen).toContain('RUN 1 Bash git status')
 })
 
-test('crash log pruning: with 60 old clean logs, all beyond the newest 10 are removed; the current one never (r1 #2)', async ($, on) => {
+test('crash log pruning: with 60 old clean logs, all beyond the newest 10 are removed; the current one never (r1 #2)', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
   const clock = mock.clock(on, { now: T0 + 20 * MIN })
@@ -895,7 +897,7 @@ test('crash log pruning: with 60 old clean logs, all beyond the newest 10 are re
   expect(runs.some(r => /^s[0-9]\.aaa1\.log$/.test(r) || r.startsWith('me-session.'))).toBe(false)
 })
 
-test('/guardian mouse prints the reset steps with the real script path', async ($, on) => {
+test('/guardian mouse prints the reset steps with the real script path', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const clock = mock.clock(on, { now: T0 })
   engine(on, files, [])
@@ -903,4 +905,121 @@ test('/guardian mouse prints the reset steps with the real script path', async (
   const out = String(((await $.command.run({ command: 'guardian', args: 'mouse' } as any)) as { text?: string }).text)
   expect(out).toContain('mouse-off.ps1')
   expect(out).toContain('Move the mouse off')
+})
+
+// ── 0.4: keep work moving ──────────────────────────────────────────────────────────────────────────────────────
+
+const CPU_30 = () => '{"v":1,"idle0":"1000","stamp0":"2000","idle1":"1700","stamp1":"3000"}'
+const CPU_95 = () => '{"v":1,"idle0":"1000","stamp0":"2000","idle1":"1050","stamp1":"3000"}'
+
+test('0.4 spare CPU: with the one slot held by another session, a heavy command runs alongside and Claude is told why', { options: { heavySlots: 1 } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  const session = mock.session(on)
+  engine(on, files, runs, CPU_30)
+  bash(on, ran)
+  files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify(otherSlot(T0)))
+  files.set(`${BASE}/heavy/slot-01.json`, JSON.stringify(heavyOf('other', [otherClaim()])))
+  await start($, clock)
+  await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(ran).toEqual(['npx vitest run'])
+  await step(clock, 1_000)
+  expect(JSON.stringify(session.appended())).toContain('spare CPU (30%)')
+  await step(clock, 3_000)
+  expect(logsOf(files)[0]![1]).toContain('PACE headroom vitest')
+})
+
+test('0.4 spare CPU never overrides an unreadable heavy file of a live session (L2, Codex r2)', async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs, CPU_30)
+  bash(on, ran)
+  files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify(otherSlot(T0)))
+  files.set(`${BASE}/heavy/slot-01.json`, '{"v":1,"sessionId":"other","gen":1,"claims":[{"torn')
+  await start($, clock)
+  const r = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(String((r as { deny?: string }).deny)).toContain('cannot be read')
+  expect(ran).toEqual([])
+})
+
+test('0.4 busy computer: the slot is still enforced; after 10 minutes of waiting the command runs anyway', { options: { heavySlots: 1 } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  const session = mock.session(on)
+  engine(on, files, runs, CPU_95)
+  bash(on, ran)
+  // A long-lived fg hold of another live session (claimed just before, deadline far ahead); its heartbeat is renewed
+  // to the current time so the owner stays live. Every time stays in the past or near future, so the file validates.
+  const hold = (now: number) => {
+    files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify(otherSlot(now)))
+    files.set(`${BASE}/heavy/slot-01.json`, JSON.stringify(heavyOf('other', [otherClaim({ claimAt: T0 - MIN, deadline: T0 + 120 * MIN })])))
+  }
+  hold(T0)
+  await start($, clock)
+  const r = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(String((r as { deny?: string }).deny)).toContain('waits at most 10 min')
+  expect(ran).toEqual([])
+  await step(clock, 5 * MIN)
+  hold(T0 + 5 * MIN)
+  const r2 = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(String((r2 as { deny?: string }).deny)).toContain('vitest')
+  expect(ran).toEqual([])
+  await step(clock, 5 * MIN + 30_000)
+  hold(T0 + 10 * MIN)
+  const r3 = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(String((r3 as { deny?: string }).deny ?? 'ran')).toBe('ran')
+  expect(ran).toEqual(['npx vitest run'])
+  await step(clock, 1_000)
+  expect(JSON.stringify(session.appended())).toContain('because it has waited 11 min')
+})
+
+test('0.4 wait cap and memory (Codex r1): free slot, CPU 70%, commit 85% — refused at first, runs after 10 minutes', { options: { heavySlots: 1 } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs, () => '{"v":1,"idle0":"1000","stamp0":"2000","idle1":"1300","stamp1":"3000"}')
+  bash(on, ran)
+  MEM.now = memAt(85)
+  try {
+    await start($, clock)
+    const r = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+    expect(String((r as { deny?: string }).deny)).toContain('85% committed')
+    expect(ran).toEqual([])
+    await step(clock, 5 * MIN)
+    await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+    expect(ran).toEqual([])
+    await step(clock, 5 * MIN + 30_000)
+    await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+    expect(ran).toEqual(['npx vitest run'])
+  } finally {
+    MEM.now = ''
+  }
+})
+
+test('0.4 wait cap and memory: at the warning line (90%) even a 10-minute waiter is held', { options: { heavySlots: 1 } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs, CPU_95)
+  bash(on, ran)
+  MEM.now = memAt(92)
+  try {
+    await start($, clock)
+    await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+    await step(clock, 11 * MIN)
+    const r = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+    // Refused (by the CPU limit, which the cap would lift if memory allowed).
+    expect(String((r as { deny?: string }).deny)).toContain('vitest was not started')
+    expect(ran).toEqual([])
+  } finally {
+    MEM.now = ''
+  }
 })

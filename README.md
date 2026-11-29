@@ -25,9 +25,10 @@ chaos-guardian adds one row above the prompt in every session:
   started, at the last check and on average since it began. `/load` lists every open session side by side.
 - **When the computer is in trouble.** If CPU or memory stays at 90 % or more for 10 minutes (brief peaks are
   fine), every session shows a warning naming the heaviest ones.
-- **One heavy job at a time.** When two sessions (or two sub-agents) both start a test run or a build, they
-  fight over the processor and both crawl. Pacing lets one heavy command run at a time across every session.
-  The other is refused with the reason, carries on with other work, and is told when the slot is free.
+- **Heavy jobs take turns only when the computer is busy.** When several sessions (or sub-agents) start test runs
+  or builds at once, they fight over the processor and all crawl. Pacing gives heavy commands a few slots (one per
+  8 logical processors) and lets more run alongside while the CPU has room. A refused command carries on with
+  other work, is told when it may run, and never waits more than 10 minutes.
 - **What was left behind.** With the guardian on, processes left by sessions that have ended are closed for you.
   Heavy processes that sit idle under a live session are pointed out to you and to that session's Claude, and
   are closed only when you say so.
@@ -86,7 +87,11 @@ Settings live in `/config` under chaos-guardian:
 | **Count every process (Windows)** | on | Counts short commands and detached processes exactly (see *How it works*). Off: sampled processes only, shown with `≈`. |
 | **Pacing** | on | Heavy commands take turns (see *Pacing*). |
 | **Pacing CPU limit (%)** | 85 | A heavy command does not start while the computer's CPU is at or above this, 50 to 100. |
-| **Heavy commands at once** | 1 | Across all sessions on the computer, 1 to 4. |
+| **Heavy commands at once** | 0 (automatic) | Across all sessions on the computer while it is busy, 1 to 8. Automatic: one per 8 logical processors, 2 to 6. |
+| **Run alongside below CPU (%)** | 60 | Under this CPU (and memory under the pacing limit), a heavy command starts even with the slots full. 0 = never. |
+| **Longest wait (minutes)** | 10 | A command that has waited this long runs anyway; only memory at the warning line still holds it, 2 to 60. |
+| **Long hold (minutes)** | 15 | A heavy command running this long keeps running but no longer takes a slot, 5 to 120. |
+| **Let programs leave the session's job (Windows)** | off | On: programs may leave the counting job (0.3 behaviour). Turn on only if a program fails to start. |
 | **Heavy commands** | tests, builds, lint, `tsc`, `codex exec`, `git push` | The list that counts as heavy (see *Pacing*). |
 | **Background hold (minutes)** | 60 | How long a background heavy command may stay untracked before you are alerted (it keeps the slot until there is evidence it ended), 5 to 120. |
 | **Resume when the slot is free** | on | An idle session whose heavy command was refused gets a new turn when the slot frees. |
@@ -114,11 +119,15 @@ heavy. `echo vitest`, `git log --grep vitest`, `vitest --version` and the text o
 
 A heavy command starts only when all of these hold:
 
-1. No other heavy command runs anywhere (or fewer than **Heavy commands at once**), in this session or another.
-2. No earlier refused request is waiting for the slot.
-3. The computer's CPU is under the **Pacing CPU limit**. If the CPU can't be read, this check passes.
-4. The computer's committed memory (RAM + page file) is under the **Pacing memory limit**. If it can't be read,
+1. Fewer heavy commands run than **Heavy commands at once**, in this session or another, and no earlier refused
+   request is waiting for the free slot. Or the CPU is under **Run alongside below CPU** (it must be read to
+   count), in which case the slots don't matter. A command running longer than **Long hold** no longer takes a slot.
+2. The computer's CPU is under the **Pacing CPU limit**. If the CPU can't be read, this check passes.
+3. The computer's committed memory (RAM + page file) is under the **Pacing memory limit**. If it can't be read,
    this check passes. After a memory refusal, the slot is offered again only once commit is 5 points under.
+
+**No session waits for ever.** A command refused for **Longest wait** runs anyway, whatever the slots and CPU. Only
+committed memory at the **Memory warning** level still holds it, because that is where a crash is near.
 
 Otherwise the command is not run and Claude reads why: who holds the slot and for how long, or the CPU or memory
 figure. It is told to go on with other work, not to sleep or retry in a loop. When the slot frees, the first
@@ -230,6 +239,12 @@ the job's totals every 15 seconds. Every process the session starts afterwards j
 Windows counts the CPU time of every member, ended ones included.
 
 - The job only counts. It sets no limits, closes nothing, and ends with the session.
+- Programs may not leave the job (0.4). Git Bash, which runs Claude's Bash commands on Windows, starts git, npm,
+  node and test runners outside the job whenever the job allows it. Until 0.3 that left most of a session's work
+  uncounted. Checked with git, npm, node, `gh`, `codex` and Playwright's Chromium: all start normally inside the
+  job. If a program refuses to start, turn on **Let programs leave the session's job**.
+- Shares are of all logical processors: on a 24-thread PC, one busy core is 4.2 %. Task Manager's CPU column is
+  "Processor Utility", which adds turbo speed and reads higher than the time-busy figure shown here.
 - The keeper uses about 100 MB of memory and a second of CPU at start, then almost nothing.
 - Turn it off with **Count every process**. The row then marks CPU with `≈`, and `/load` says so.
 

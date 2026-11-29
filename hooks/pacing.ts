@@ -310,7 +310,38 @@ export const IDLE_WAITER_MS = 2 * 60_000
 /** 0.3 (C13 Q4): a claim converted this close to a Stop may be missing from its list; it is not released by it. */
 export const STOP_MARGIN_MS = 2_000
 
-export type PaceConfig = { heavySlots: number; pacingCpu: number; backgroundHoldMs: number }
+/**
+ * 0.4: `longHoldMs` — a fg/bg claim held this long still runs but no longer takes a slot (a 40-minute push gate
+ * must not stop every other session). `headroomCpu` — under this CPU a heavy command starts even with the slots
+ * full. `maxWaitMs` — a waiter refused for this long starts anyway (memory permitting). Optional: older callers and
+ * tests keep 0.3 behaviour.
+ */
+export type PaceConfig = { heavySlots: number; pacingCpu: number; backgroundHoldMs: number; longHoldMs?: number; headroomCpu?: number; maxWaitMs?: number }
+
+/** 0.4 defaults. */
+export const LONG_HOLD_MS = 15 * 60_000
+export const HEADROOM_CPU = 60
+export const MAX_WAIT_MS = 10 * 60_000
+
+/** 0.4: the default number of heavy slots for a computer: one per 8 logical processors, 2 to 6. */
+export const defaultSlots = (cores: number) => Math.min(6, Math.max(2, Math.round((Number.isFinite(cores) ? cores : 0) / 8)))
+
+/** Why a refused-by-slots command may run anyway (0.4): spare CPU, or it has waited long enough. */
+export type Bypass = 'headroom' | 'cap' | null
+
+/**
+ * 0.4: whether a heavy command the slots would refuse may start. `headroom`: CPU known and under `headroomCpu`, and
+ * commit under its pacing limit. `cap`: its wait ticket is `maxWaitMs` old; it then runs at any CPU, and memory
+ * only stops it at the warning line (the point where a crash is near). Missing readings never grant headroom.
+ */
+export function bypass(
+  cpu: number | null, commit: number | null, waitedSince: number | null, at: number,
+  cfg: { headroomCpu: number; maxWaitMs: number; commitLimit: number; commitWarn: number },
+): Bypass {
+  if (waitedSince !== null && at - waitedSince >= cfg.maxWaitMs && !(commit !== null && commit >= cfg.commitWarn)) return 'cap'
+  if (cpu !== null && cpu < cfg.headroomCpu && !(commit !== null && commit >= cfg.commitLimit)) return 'headroom'
+  return null
+}
 
 /** What a reader knows about one slot's heavy file. */
 export type SeenFile = {
@@ -416,7 +447,12 @@ export function waits(c: Claim, isOwnerLive: boolean, at: number, view: LineView
   return view === 'offer' || ownerIdleSince === null || at - ownerIdleSince <= IDLE_WAITER_MS
 }
 
-export type Holder = { sessionId: string; mine: boolean; project: string; claim: Claim | null; weight: number }
+/** `long` (0.4): held past longHoldMs; still listed, weight 0, so it takes no slot. */
+export type Holder = { sessionId: string; mine: boolean; project: string; claim: Claim | null; weight: number; long?: boolean }
+
+/** 0.4: a running claim held at least longHoldMs (from when it started) no longer takes a slot. */
+export const isLongHold = (c: Claim, at: number, cfg: PaceConfig) =>
+  c.kind !== 'wait' && cfg.longHoldMs !== undefined && cfg.longHoldMs > 0 && at - c.claimAt >= cfg.longHoldMs
 
 /** Every claim that holds a slot now; an unreadable file holds them all (L2). */
 export function holders(files: SeenFile[], me: string, at: number, cfg: PaceConfig, check: KeyCheck, os: 'windows' | 'macos'): Holder[] {
@@ -428,7 +464,9 @@ export function holders(files: SeenFile[], me: string, at: number, cfg: PaceConf
       continue
     }
     for (const c of s.file.claims) {
-      if (holds(c, s.isOwnerLive, at, cfg, check, os)) out.push({ sessionId: s.file.sessionId, mine: s.file.sessionId === me, project: s.project, claim: c, weight: 1 })
+      if (!holds(c, s.isOwnerLive, at, cfg, check, os)) continue
+      const long = isLongHold(c, at, cfg)
+      out.push({ sessionId: s.file.sessionId, mine: s.file.sessionId === me, project: s.project, claim: c, weight: long ? 0 : 1, ...(long ? { long } : {}) })
     }
   }
   return out
@@ -446,8 +484,9 @@ export function waiters(files: SeenFile[], at: number, view: LineView = 'admissi
 
 /** The order in which claims hold the slots: claimAt, then sessionId, then id (P2 step 4). */
 export function rankOf(hs: Holder[], sessionId: string, id: string): number {
+  // Long holds (0.4) take no slot, so they rank no one out; the caller's own claim is always ranked.
   const ranked = hs
-    .filter(h => h.claim !== null)
+    .filter(h => h.claim !== null && (h.weight > 0 || (h.sessionId === sessionId && h.claim.id === id)))
     .sort((a, b) => a.claim!.claimAt - b.claim!.claimAt || a.sessionId.localeCompare(b.sessionId) || a.claim!.id.localeCompare(b.claim!.id))
   const unreadable = hs.filter(h => h.claim === null).reduce((s, h) => s + h.weight, 0)
   const k = ranked.findIndex(h => h.sessionId === sessionId && h.claim!.id === id)
@@ -480,7 +519,7 @@ export function holderText(h: Holder, at: number): string {
   return `${who} has run a heavy command (${h.claim.phrase})${how} for ${minutesSince(at, h.claim.claimAt)} min`
 }
 
-export const DONT_POLL = 'Do not retry now, and do not sleep or poll for it. Carry on with work that needs no heavy command; chaos-guardian will add a note here when the slot is free for you. If nothing else is left, end your turn and tell the user you are waiting for the heavy slot.'
+export const DONT_POLL = 'Do not retry now, and do not sleep or poll for it. Keep working on what needs no heavy command: plan or review the next step, read and edit code, write docs or tests, run one test file directly, prepare the commit. chaos-guardian adds a note here when you may run it. End your turn only when none of that is left, and tell the user you are waiting for the heavy slot.'
 
 /** 0.3 (C13 K7): with resumeWhenFree on, an idle main loop is started again when the slot is offered to it. */
 export const RESUMES = ' If you end your turn, this session is resumed automatically when the slot is free.'
@@ -488,9 +527,17 @@ export const RESUMES = ' If you end your turn, this session is resumed automatic
 /** The text after a refusal: never poll; with `resumes`, it also says the session will be woken (K7). */
 export const dontPoll = (resumes: boolean) => DONT_POLL + (resumes ? RESUMES : '')
 
-export function refusalText(phrase: string, reason: string, heavySlots: number, resumes = false): string {
+export function refusalText(phrase: string, reason: string, heavySlots: number, resumes = false, maxWaitMs?: number): string {
   const limit = heavySlots === 1 ? 'only 1 heavy command runs at a time on this computer' : `only ${heavySlots} heavy commands run at once on this computer`
-  return `chaos-guardian pacing: ${phrase} was not started. ${reason}, and ${limit}. You can also run a smaller part (one test file) later. If it cannot wait, tell the user; they can type /pace allow to let your next heavy command through. ${dontPoll(resumes)}`
+  const cap = maxWaitMs !== undefined && maxWaitMs > 0 ? ` It waits at most ${Math.round(maxWaitMs / 60_000)} min, unless memory is near full; then it may run.` : ''
+  return `chaos-guardian pacing: ${phrase} was not started. ${reason}, and ${limit}.${cap} You can also run a smaller part (one test file) later. If it cannot wait, tell the user; they can type /pace allow to let your next heavy command through. ${dontPoll(resumes)}`
+}
+
+/** 0.4: the note Claude reads when a command ran past full slots, so it knows why it was let through. */
+export function bypassNote(phrase: string, by: Exclude<Bypass, null>, cpu: number | null, waitedMs: number): string {
+  return by === 'cap'
+    ? `chaos-guardian pacing: ${phrase} runs although the heavy slots are full, because it has waited ${Math.round(waitedMs / 60_000)} min (the most a command waits). Keep it as small as the task allows.`
+    : `chaos-guardian pacing: ${phrase} runs alongside other heavy commands because the computer has spare CPU (${cpu === null ? '?' : Math.round(cpu)}%).`
 }
 
 // ── background processes (D3, E3, G3, H2) ───────────────────────────────────────────────────────────────────────

@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.0 (2026-11-29)
+
+Work keeps moving, and every session's CPU is counted.
+
+- **Fix: three sessions could all wait behind one long command.** One heavy slot meant a 40-minute push gate stopped
+  every other session. Now:
+  - **Slots follow the computer:** one per 8 logical processors, 2 to 6 (3 on a 24-thread PC). **Heavy commands
+    at once** 0 = automatic; up to 8.
+  - **Spare CPU runs alongside:** under 60 % CPU (**Run alongside below CPU**) a heavy command starts even with
+    the slots full. The CPU and memory limits still apply.
+  - **No wait over 10 minutes** (**Longest wait**): a refused command then runs anyway. Only committed memory at
+    the warning line (90 %) still holds it.
+  - **Long holds take no slot:** a heavy command running over 15 minutes (**Long hold**) keeps running but frees
+    its slot. `/pace` lists it as long-running.
+  - Claude is told why a command was let through. A refusal names the longest wait and lists the work to do
+    meanwhile (plan, review, edit, docs, one test file, commit prep) before ending the turn.
+- **Fix: session CPU was badly undercounted on Windows.** Git Bash starts git, npm, node and tests outside the
+  session's job when the job allows it, and the job did. Measured 11-29: a test run of ~4 cores was credited to no
+  session, and the session showed 0.2 %. The job no longer lets programs leave. git, npm, node, `gh`, `codex` and
+  Playwright's Chromium all start inside it. **Let programs leave the session's job** (off) restores 0.3 behaviour.
+- `/load` explains the shares: they are of all logical processors (one busy core = 4.2 % on 24 threads), and Task
+  Manager's "Processor Utility" reads higher than this figure (time busy).
+
 ## 0.3.0 (2026-11-29)
 
 A crash log, a memory guard, and no more standstills between sessions.

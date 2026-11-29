@@ -12,9 +12,9 @@ import {
   ALLOW_MS, CLAIM_CAP, DEFAULT_HEAVY, dontPoll, FG_DEFAULT_TIMEOUT_MS, FG_MAX_TIMEOUT_MS, FG_SLACK_MS, OFFER_MS, UNKNOWN_CAP_MS, WAIT_LAPSE_MS,
   asHeavyFile, finishedTasks, heavyPhrase, holderText, holders, holds, isGhost, isStandstill, isTaskOver, minutesSince, newDescendants,
   overByAgentEnd, overByStopList, parseCpuNowMac, parseCpuNowWindows, parseHeavyList, precheck, rankOf, refusalText, updateBackground,
-  waiters, waits,
+  waiters, waits, bypass, bypassNote, defaultSlots, HEADROOM_CPU, LONG_HOLD_MS, MAX_WAIT_MS,
 } from './pacing'
-import type { KeyCheck, PaceConfig, SeenFile, Shell, StopTask } from './pacing'
+import type { Bypass, KeyCheck, PaceConfig, SeenFile, Shell, StopTask } from './pacing'
 import { capCommand, isCommitClear, isCommitHigh, keeperCommit, parseMemNowMac, parseMemNowWindows, warnStep } from './memguard'
 import {
   LOG_NAME, OUT_LINES, SCAN_UNITS, clip, exitOf, isClean, isCrash, lineOf, mask, parseHeader, parseLog, parseLogName,
@@ -86,7 +86,11 @@ const S = {
   pacing: true,
   /** /pace off for this session. */
   isPaceOff: false,
-  pace: { heavySlots: 1, pacingCpu: 85, backgroundHoldMs: 60 * 60_000 } as PaceConfig,
+  pace: { heavySlots: 2, pacingCpu: 85, backgroundHoldMs: 60 * 60_000, longHoldMs: LONG_HOLD_MS, headroomCpu: HEADROOM_CPU, maxWaitMs: MAX_WAIT_MS } as PaceConfig,
+  /** 0.4: heavySlots not set by the person, so it follows the core count (defaultSlots) once a snapshot is read. */
+  slotsAuto: true,
+  /** 0.4: let programs leave the session's job (0.3 behaviour). Off: Git Bash's children stay counted. */
+  allowBreakaway: false,
   heavyList: [] as string[][],
   /** This module incarnation's id: only the incarnation named in $.state `writer` writes the heavy file. */
   inc: '',
@@ -266,7 +270,7 @@ function startKeeper($: Engine) {
   void (async () => {
     let buffer = ''
     try {
-      const child = $.process.spawn({ argv: [...argv('keeper-windows.ps1'), String(root.pid), root.created, String(KEEPER_EVERY_SEC)] })
+      const child = $.process.spawn({ argv: [...argv('keeper-windows.ps1'), String(root.pid), root.created, String(KEEPER_EVERY_SEC), S.allowBreakaway ? '1' : '0'] })
       for await (const chunk of child) {
         if (chunk.stream !== 'stdout') continue
         buffer += chunk.text
@@ -300,7 +304,10 @@ const freshKeeper = (at: number) => (S.keeper !== null && at - S.keeper.gotAt <=
 
 async function readSnapshot($: Engine, at: number): Promise<Snapshot | null> {
   const base = await folder($)
-  return base === null ? null : asSnapshot(await readJson($, `${base}/snapshot.json`), at)
+  const snap = base === null ? null : asSnapshot(await readJson($, `${base}/snapshot.json`), at)
+  // 0.4: with Heavy commands at once unset, the slots follow the computer's logical processors.
+  if (snap !== null && S.slotsAuto) S.pace = { ...S.pace, heavySlots: defaultSlots(snap.cores) }
+  return snap
 }
 
 async function readLease($: Engine): Promise<Lease | null> {
@@ -875,10 +882,10 @@ async function refuse($: Engine, phrase: string, agent: string | null, reason: s
   // Only the main loop is woken (K2); a sub-agent's refusal does not promise it.
   const resumes = S.resumeWhenFree && S.isInteractive && agent === null
   if (at - last < 2 * 60_000) return { deny: `chaos-guardian pacing: ${phrase} still waits (${reason}). ${dontPoll(resumes)}` }
-  return { deny: refusalText(phrase, reason, S.pace.heavySlots, resumes) }
+  return { deny: refusalText(phrase, reason, S.pace.heavySlots, resumes, S.pace.maxWaitMs) }
 }
 
-type Admission = { id: string } | { deny: string }
+type Admission = { id: string; note?: string } | { deny: string }
 
 /** Decides one heavy call (P2, D5, D7): precheck → claim → confirm and rank → CPU. Runs in the session's queue. */
 function admit($: Engine, phrase: string, agent: string | null, timeoutMs: number): Promise<Admission> {
@@ -916,8 +923,23 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
     }
     const os = osName()
     let check = await keyCheck($, at)
+    // 0.4: when the slots (or the CPU limit) would refuse, spare CPU or a long enough wait lets the command run.
+    const waitedSince = () => {
+      const w = S.mine.find(x => x.kind === 'wait' && x.agent === agent)
+      return w ? (w.since ?? w.claimAt) : null
+    }
+    const tryBypass = async (t: number): Promise<Bypass> =>
+      bypass((await cpuNow($, t)).cpu, await memNow($, t), waitedSince(), t, {
+        headroomCpu: S.pace.headroomCpu ?? 0, maxWaitMs: S.pace.maxWaitMs ?? Infinity, commitLimit: S.commitLimit, commitWarn: S.commitWarn,
+      })
+    let by: Bypass = null
+    const waitedFrom = waitedSince()
     const pre = precheck(await seenFiles($, at), me, agent, at, S.pace, check, os)
-    if (!pre.ok) {
+    // An unreadable heavy file holds every slot (L2) and is never bypassed: the cross-session state is not known
+    // (Codex code r2). It lapses on its own (15 min with a live owner), so this cannot stall for ever.
+    const isUnreadable = (hs: readonly { claim: unknown }[]) => hs.some(h => h.claim === null)
+    if (!pre.ok && !isUnreadable(pre.holders)) by = await tryBypass(at)
+    if (!pre.ok && by === null) {
       addWait(phrase, agent, at)
       await save($)
       const first = pre.why === 'queue'
@@ -934,7 +956,11 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
     const at2 = await $.clock.now()
     check = await keyCheck($, at2)
     const hs = holders(await seenFiles($, at2), me, at2, S.pace, check, os)
-    if (rankOf(hs, me, c.id) >= S.pace.heavySlots) {
+    if (isUnreadable(hs)) by = null
+    // A headroom pass is re-checked here too (Codex code r3): CPU may have risen since the precheck. Only the wait
+    // cap, once reached, is kept.
+    if (by !== 'cap' && !isUnreadable(hs) && rankOf(hs, me, c.id) >= S.pace.heavySlots) by = await tryBypass(at2)
+    if (by === null && rankOf(hs, me, c.id) >= S.pace.heavySlots) {
       S.mine = S.mine.filter(x => x.id !== c.id)
       addWait(phrase, agent, at2)
       await save($)
@@ -943,7 +969,9 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
       return refuse($, phrase, agent, why.charAt(0).toUpperCase() + why.slice(1), at2)
     }
     const cpu = await cpuNow($, at2)
-    if (cpu.cpu !== null && cpu.cpu >= S.pace.pacingCpu) {
+    // The CPU limit holds too, except for a command that has waited its full time (the wait cap).
+    if (by !== 'cap' && cpu.cpu !== null && cpu.cpu >= S.pace.pacingCpu && (await tryBypass(at2)) === 'cap') by = 'cap'
+    if (by !== 'cap' && cpu.cpu !== null && cpu.cpu >= S.pace.pacingCpu) {
       S.mine = S.mine.filter(x => x.id !== c.id)
       addWait(phrase, agent, at2)
       await save($)
@@ -955,15 +983,25 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
       S.lastNoReadingAt = at2
       logLine($, 'PACE no-commit-reading')
     }
-    if (isCommitHigh(commit, S.commitLimit)) {
+    // After the wait cap, memory stops it only at the warning line (C7), where a crash is near. A waiter that met
+    // no other limit reaches the cap here (Codex code r1: free slot, CPU under the limit, commit 80–89 %).
+    if (by !== 'cap' && isCommitHigh(commit, S.commitLimit) && (await tryBypass(at2)) === 'cap') by = 'cap'
+    const memLimit = by === 'cap' ? S.commitWarn : S.commitLimit
+    if (isCommitHigh(commit, memLimit)) {
       S.mine = S.mine.filter(x => x.id !== c.id)
       addWait(phrase, agent, at2)
       S.commitHeld = true
       await save($)
-      return refuse($, phrase, agent, `The computer's memory is ${Math.round(commit!)}% committed (pacing limit ${S.commitLimit}%; RAM + page file). If you must run it, run a smaller part (one test file) or fewer workers`, at2)
+      return refuse($, phrase, agent, `The computer's memory is ${Math.round(commit!)}% committed (pacing limit ${memLimit}%; RAM + page file). If you must run it, run a smaller part (one test file) or fewer workers`, at2)
     }
     if (dropWait(agent)) await save($)
     S.lastRefusal.delete(agent ?? 'main')
+    if (by !== null) {
+      const text = bypassNote(phrase, by, cpu.cpu, waitedFrom === null ? 0 : at2 - waitedFrom)
+      logLine($, `PACE ${by} ${phrase}${agent ? ` [agent ${agent.slice(0, 8)}]` : ''}`)
+      await note($, by === 'cap' ? `▶ ${phrase} runs after its ${Math.round((S.pace.maxWaitMs ?? 0) / 60_000)} min wait` : `▶ ${phrase} runs on spare CPU`, at2, 5 * 60_000)
+      return { id: c.id, note: text }
+    }
     return { id: c.id }
   })
 }
@@ -1265,7 +1303,19 @@ async function paceTick($: Engine, at: number) {
       const queue = waiters(files, at, 'offer')
       const free = S.pace.heavySlots - used
       const offered = queue.slice(0, Math.max(0, free)).filter(w => w.sessionId === S.record!.sessionId).map(w => w.claim)
+      // 0.4: with spare CPU, this session's first waiter is offered a turn although the slots are full.
+      if (offered.length === 0) {
+        const cpu = (await cpuNow($, at)).cpu
+        if (cpu !== null && cpu < (S.pace.headroomCpu ?? 0)) offered.push(mineWaiting[0]!)
+      }
       if (offered.length > 0) await offerSlot($, offered, at)
+    }
+    // 0.4: a waiter that has waited its full time is offered a turn whatever the slots, unless memory is at the
+    // warning line; it then runs past the slots (admit's wait cap), so no session waits for ever.
+    const overdue = S.mine.filter(c => c.kind === 'wait' && c.offerAt == null && c.notifiedAt == null && at - (c.since ?? c.claimAt) >= (S.pace.maxWaitMs ?? Infinity))
+    if (overdue.length > 0) {
+      const commit = await memNow($, at)
+      if (!(commit !== null && commit >= S.commitWarn)) await offerSlot($, overdue, at)
     }
     if (S.pendingClears.size > 0) await clearPending($)
     // A live owner rewrites its claims every tick, so a torn write heals (E2). Nothing to write when there are none
@@ -1284,11 +1334,11 @@ async function paceReport($: Engine, at: number): Promise<string> {
   const stuck = isStandstill(hs, queue, files, at)
   const ghost = hs.find(h => h.claim !== null && isGhost(h.claim))
   const lines = [
-    `Pacing: ${S.isPaceOff ? 'OFF for this session (/pace on)' : 'on'} · ${S.pace.heavySlots} heavy command${S.pace.heavySlots > 1 ? 's' : ''} at a time · CPU limit ${S.pace.pacingCpu}%${S.allowUntil >= at ? ' · next heavy command allowed (/pace allow)' : ''}`,
+    `Pacing: ${S.isPaceOff ? 'OFF for this session (/pace on)' : 'on'} · ${S.pace.heavySlots} heavy command${S.pace.heavySlots > 1 ? 's' : ''} at a time · CPU limit ${S.pace.pacingCpu}% · more run alongside while CPU < ${S.pace.headroomCpu ?? 0}% · no wait over ${Math.round((S.pace.maxWaitMs ?? 0) / 60_000)} min · holds over ${Math.round((S.pace.longHoldMs ?? 0) / 60_000)} min take no slot${S.allowUntil >= at ? ' · next heavy command allowed (/pace allow)' : ''}`,
     `CPU: ${cpu ? `${pct(cpu.cpu)} (${cpu.source}, ${minutes(at - cpu.at)} ago)` : 'not read yet'}${S.bgCost ? ` · background check ${(S.bgCost.wallMs / 1000).toFixed(1)} s` : ''}`,
     `Memory (commit, RAM + page file): ${S.memCache?.pct != null ? `${pct(S.memCache.pct)} (${S.memCache.source}, ${minutes(at - S.memCache.at)} ago)` : 'not read yet'} · limit ${S.commitLimit}% · warning ${S.commitWarn}%${S.commitHeld ? ' · offers held until it falls 5 points under the limit' : ''}${S.nodeCapMB > 0 ? ` · Node cap ${S.nodeCapMB} MB` : ''}`,
     hs.length === 0 ? 'Heavy slot: free' : 'Heavy slot:',
-    ...hs.map(h => `  ${h.claim ? h.claim.id.slice(-6).padEnd(7) : '       '}${holderText(h, at)}${h.claim?.unknownSince != null ? ' (not known whether it still runs)' : ''}`),
+    ...hs.map(h => `  ${h.claim ? h.claim.id.slice(-6).padEnd(7) : '       '}${holderText(h, at)}${h.claim?.unknownSince != null ? ' (not known whether it still runs)' : ''}${h.long ? ' (long-running: takes no slot)' : ''}`),
     ...(queue.length > 0 ? ['Waiting:', ...queue.map(w => `  ${w.project}: ${w.claim.phrase}, since ${minutesSince(at, w.claim.since ?? w.claim.claimAt)} min${w.claim.notifiedAt || w.claim.offerAt ? ' (offered the slot)' : ''}`)] : []),
     stuck && ghost?.claim
       ? `⚠ Possible standstill: the only hold is ${ghost.claim.phrase}, not known to still run, and every waiting session is idle. If it has ended, type /pace release ${ghost.claim.id.slice(-6)} (works from any session).`
@@ -1372,6 +1422,8 @@ async function loadReport($: Engine) {
       ? `Outside these sessions: CPU ${pct(outside)} (other programs${approx ? ', and short-lived work of sessions marked ≈' : ''})`
       : isCurrent ? '' : 'Outside these sessions: known once every session has read the latest check (within a minute).',
     approx ? '≈ = sampled processes only: work that started and ended between checks is not in that session’s figure.' : '',
+    // 0.4: why the figures look small, and why Task Manager reads higher.
+    `CPU shares are of all ${snap.cores} logical processors, averaged over the check: one busy core is ${pct(100 / snap.cores)}.${S.isWindows ? ' Task Manager shows “Processor Utility”, which adds turbo speed and reads higher than this figure (time busy).' : ''}`,
     keeper,
     snap.alert ? `⚠ ${snap.alert.cpu ? 'CPU' : 'memory'} at ${S.cfg.threshold}% or more since ${minutes(at - snap.alert.since)} ago` : '',
     await heavyLine($, at),
@@ -1684,6 +1736,7 @@ export const register: Register = (on, options) => {
   S.guardian = options.guardian === true
   S.tellClaude = options.tellClaude !== false
   S.jobAccounting = options.jobAccounting !== false
+  S.allowBreakaway = options.allowBreakaway === true
   S.cfg = {
     orphanGraceMs: Math.max(2, Number(options.orphanGraceMinutes ?? 10) || 10) * 60_000,
     idleMs: Math.max(10, Number(options.idleMinutes ?? 30) || 30) * 60_000,
@@ -1693,10 +1746,17 @@ export const register: Register = (on, options) => {
     protectedNames: parseProtected(String(options.protectedNames ?? '')),
   }
   S.pacing = options.pacing !== false
+  // 0.4: 0 or unset = automatic (one slot per 8 logical processors, 2 to 6).
+  const slots = Math.round(Number(options.heavySlots ?? 0) || 0)
+  S.slotsAuto = slots <= 0
+  const pacingCpu = Math.min(100, Math.max(50, Number(options.pacingCpu ?? 85) || 85))
   S.pace = {
-    heavySlots: Math.min(4, Math.max(1, Math.round(Number(options.heavySlots ?? 1) || 1))),
-    pacingCpu: Math.min(100, Math.max(50, Number(options.pacingCpu ?? 85) || 85)),
+    heavySlots: S.slotsAuto ? 2 : Math.min(8, Math.max(1, slots)),
+    pacingCpu,
     backgroundHoldMs: Math.min(120, Math.max(5, Number(options.backgroundHoldMinutes ?? 60) || 60)) * 60_000,
+    longHoldMs: Math.min(120, Math.max(5, Number(options.longHoldMinutes ?? 15) || 15)) * 60_000,
+    headroomCpu: Math.min(pacingCpu, Math.max(0, Number(options.headroomCpu ?? HEADROOM_CPU) || 0)),
+    maxWaitMs: Math.min(60, Math.max(2, Number(options.maxWaitMinutes ?? 10) || 10)) * 60_000,
   }
   S.resumeWhenFree = options.resumeWhenFree !== false
   S.heavyList = parseHeavyList(typeof options.heavyCommands === 'string' && options.heavyCommands.trim() ? options.heavyCommands : DEFAULT_HEAVY)
@@ -1832,6 +1892,10 @@ export const register: Register = (on, options) => {
       (): Admission => ({ deny: `chaos-guardian pacing: ${phrase} was not started: pacing failed to check the heavy slot. Carry on with other work and try again later; the user can type /pace allow or /pace off.` }),
     )
     if ('deny' in got) return { deny: got.deny }
+    // 0.4: let Claude know why it ran past full slots (spare CPU or its wait cap). Never delays the command.
+    if (got.note !== undefined && S.tellClaude) {
+      void $.session.append({ message: { type: 'user', content: [{ type: 'text', text: got.note }] } }).catch(() => undefined)
+    }
     // 0.3 (C8): an opt-in heap cap for heavy Node commands.
     const capped = S.nodeCapMB > 0 ? capCommand(command, shell, phrase, S.nodeCapMB) : null
     const sent = capped !== null ? ({ ...e, command: capped } as typeof e) : e

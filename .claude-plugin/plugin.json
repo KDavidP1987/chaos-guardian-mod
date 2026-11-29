@@ -1,6 +1,6 @@
 {
   "name": "chaos-guardian",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "See how much CPU and memory each Claude Code session takes, let heavy commands (tests, builds) take turns across sessions so the computer is not overloaded, keep a crash log so the next session knows where work stopped, and, with the opt-in guardian, close processes that ended sessions left behind.",
   "author": { "name": "SkillEra IO, LLC", "url": "https://skillera.io" },
   "license": "MIT",
@@ -45,8 +45,32 @@
     "heavySlots": {
       "type": "number",
       "title": "Heavy commands at once",
-      "description": "How many heavy commands may run at the same time across all Claude sessions on this computer (1 to 4).",
-      "default": 1
+      "description": "How many heavy commands may run at the same time across all Claude sessions on this computer while the CPU is busy (1 to 8). 0 = automatic: one per 8 logical processors, 2 to 6.",
+      "default": 0
+    },
+    "headroomCpu": {
+      "type": "number",
+      "title": "Run alongside below CPU (%)",
+      "description": "While the computer's CPU is under this share (and memory under the pacing limit), a heavy command starts even when the heavy slots are full. 0 = never; at most the pacing CPU limit.",
+      "default": 60
+    },
+    "maxWaitMinutes": {
+      "type": "number",
+      "title": "Longest wait (minutes)",
+      "description": "A heavy command that has waited this long runs anyway, whatever the slots and CPU; only memory at the warning line still holds it (2 to 60). No session waits for ever.",
+      "default": 10
+    },
+    "longHoldMinutes": {
+      "type": "number",
+      "title": "Long hold (minutes)",
+      "description": "A heavy command that has run this long keeps running but no longer takes a slot, so one long push gate or build does not stop every other session (5 to 120).",
+      "default": 15
+    },
+    "allowBreakaway": {
+      "type": "boolean",
+      "title": "Let programs leave the session's job (Windows)",
+      "description": "Off: every program a session starts is counted, including those Git Bash starts. On: programs may leave the counting job (0.3 behaviour; their CPU is then missed). Turn on only if a program fails to start.",
+      "default": false
     },
     "heavyCommands": {
       "type": "string",

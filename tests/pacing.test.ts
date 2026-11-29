@@ -4,7 +4,7 @@ import type { Claim, HeavyFile, Proc } from '../types'
 import {
   DEFAULT_HEAVY, OFFER_MS, RESERVATION_MS, keyCreatedMs, UNKNOWN_CAP_MS, asHeavyFile, finishedTasks, heavyPhrase, holders, holds,
   isStandstill, isTaskOver, newDescendants, overByAgentEnd, overByStopList, parseCpuNowMac, parseCpuNowWindows, parseHeavyList,
-  precheck, rankOf, refusalText, trackKeys, updateBackground, waiters,
+  precheck, rankOf, refusalText, trackKeys, updateBackground, waiters, bypass, bypassNote, defaultSlots,
 } from '../hooks/pacing'
 import type { KeyCheck, PaceConfig, SeenFile } from '../hooks/pacing'
 import { keeperMachineCpu, keeperStart, parseKeeper } from '../hooks/core'
@@ -381,4 +381,74 @@ test('keeper start (E9): a session that started mid-interval starts from its fir
   const before = kr(T0 - 10_000, 0)
   expect(keeperStart([before, r1, r2], T0, T0 + 5 * MIN, 30_000)).toBe(before)
   expect(keeperStart([], T0, T0 + 5 * MIN, 30_000)).toBe(null)
+})
+
+// ── 0.4: keep work moving ──────────────────────────────────────────────────────────────────────────────────────
+
+const LIM = { headroomCpu: 60, maxWaitMs: 10 * MIN, commitLimit: 80, commitWarn: 90 }
+
+test('0.4 bypass: spare CPU runs alongside; a busy computer still refuses; missing CPU never grants headroom', () => {
+  expect(bypass(35, 50, null, T0, LIM)).toBe('headroom')
+  expect(bypass(60, 50, null, T0, LIM)).toBe(null)
+  expect(bypass(90, 50, null, T0, LIM)).toBe(null)
+  expect(bypass(null, 50, null, T0, LIM)).toBe(null)
+  // Memory at the pacing limit: no headroom.
+  expect(bypass(35, 80, null, T0, LIM)).toBe(null)
+  expect(bypass(35, null, null, T0, { ...LIM, headroomCpu: 0 })).toBe(null)
+})
+
+test('0.4 bypass: after the longest wait it runs at any CPU; only memory at the warning line holds it', () => {
+  expect(bypass(95, 50, T0, T0 + 10 * MIN, LIM)).toBe('cap')
+  expect(bypass(95, 50, T0, T0 + 10 * MIN - 1, LIM)).toBe(null)
+  expect(bypass(95, 85, T0, T0 + 10 * MIN, LIM)).toBe('cap')
+  expect(bypass(95, 90, T0, T0 + 30 * MIN, LIM)).toBe(null)
+  expect(bypass(95, null, T0, T0 + 10 * MIN, LIM)).toBe('cap')
+})
+
+test('0.4 long holds: a claim held 15 min still holds but takes no slot, and ranks no one out', () => {
+  const cfg = { ...CFG, longHoldMs: 15 * MIN }
+  const push = claim({ id: 'push-1', kind: 'bg', deadline: 0, phrase: 'git push', keys: ['10@1'], convertedAt: T0 })
+  const files = [seen(1, fileOf('rel', [push]))]
+  const alive: KeyCheck = () => 'alive'
+  // Before 15 min it fills the one slot.
+  expect(precheck(files, 'me', null, T0 + 14 * MIN, cfg, alive, 'windows')).toMatchObject({ ok: false, why: 'slot' })
+  // After: listed, weight 0, so the slot is free.
+  const hs = holders(files, 'me', T0 + 15 * MIN, cfg, alive, 'windows')
+  expect(hs).toHaveLength(1)
+  expect(hs[0]).toMatchObject({ weight: 0, long: true })
+  expect(precheck(files, 'me', null, T0 + 15 * MIN, cfg, alive, 'windows')).toEqual({ ok: true })
+  const mine = claim({ id: 'm-1', claimAt: T0 + 16 * MIN, deadline: T0 + 20 * MIN })
+  const both = holders([...files, seen(2, fileOf('me', [mine]))], 'me', T0 + 16 * MIN, cfg, alive, 'windows')
+  expect(rankOf(both, 'me', 'm-1')).toBe(0)
+  // Without longHoldMs (0.3 config) nothing changes.
+  expect(precheck(files, 'me', null, T0 + 60 * MIN, CFG, alive, 'windows')).toMatchObject({ ok: false, why: 'slot' })
+})
+
+test('0.4 three sessions: one long push gate, two others both get to run', () => {
+  const cfg = { ...CFG, heavySlots: defaultSlots(24), longHoldMs: 15 * MIN }
+  expect(cfg.heavySlots).toBe(3)
+  const push = seen(1, fileOf('rel', [claim({ id: 'p', kind: 'bg', deadline: 0, keys: ['10@1'], convertedAt: T0 })]))
+  const alive: KeyCheck = () => 'alive'
+  const at = T0 + 2 * MIN
+  expect(precheck([push], 'web', null, at, cfg, alive, 'windows')).toEqual({ ok: true })
+  const web = seen(2, fileOf('web', [claim({ id: 'w', claimAt: at, deadline: at + 3 * MIN })]))
+  expect(precheck([push, web], 'ops', null, at, cfg, alive, 'windows')).toEqual({ ok: true })
+})
+
+test('0.4 defaultSlots: one per 8 logical processors, 2 to 6', () => {
+  expect(defaultSlots(4)).toBe(2)
+  expect(defaultSlots(8)).toBe(2)
+  expect(defaultSlots(24)).toBe(3)
+  expect(defaultSlots(32)).toBe(4)
+  expect(defaultSlots(128)).toBe(6)
+  expect(defaultSlots(Number.NaN)).toBe(2)
+})
+
+test('0.4 texts: the refusal says the longest wait and lists other work; the bypass note says why', () => {
+  const t = refusalText('vitest', 'Busy', 3, false, 10 * MIN)
+  expect(t).toContain('waits at most 10 min')
+  expect(t).toContain('plan or review the next step')
+  expect(refusalText('vitest', 'Busy', 3)).not.toContain('waits at most')
+  expect(bypassNote('vitest', 'cap', 95, 12 * MIN)).toContain('waited 12 min')
+  expect(bypassNote('vitest', 'headroom', 34.6, 0)).toContain('spare CPU (35%)')
 })

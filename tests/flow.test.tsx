@@ -125,8 +125,9 @@ test('job keeper: the band counts the job’s CPU, ended processes included, and
   push(keeper(100, T0))
   await $.session.start({ cwd: '/work/my-project', surface: 'terminal', isInteractive: true } as any)
   const args = spawned[0] ?? []
-  expect(String(args[args.length - 4]).endsWith('keeper-windows.ps1')).toBe(true)
-  expect(args.slice(-3)).toEqual(['100', ft(T0 - 60 * MIN), '15'])
+  expect(String(args[args.length - 5]).endsWith('keeper-windows.ps1')).toBe(true)
+  // 0.4: the fifth argument is AllowBreakaway, off by default (Git Bash's children stay in the job).
+  expect(args.slice(-4)).toEqual(['100', ft(T0 - 60 * MIN), '15', '0'])
   await clock.advance(1_000)
   await clock.advance(4 * MIN + 30_000)
   // Between the two samples the dev server (310) used no CPU, but the job counted 90 s: short commands that ended.

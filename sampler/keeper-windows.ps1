@@ -2,8 +2,11 @@
 # Run by the mod with: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File keeper-windows.ps1 <rootPid> <rootCreated> <everySec>
 #
 # Puts the session's Claude process and its current descendants into a Windows job object. It sets no limits and
-# no kill-on-close, and allows breakaway, so a program that asks to leave the job starts as it would without one;
-# the job only counts. Every process the session starts afterwards joins the job by itself, also
+# no kill-on-close; the job only counts. 0.4: by default it does NOT allow breakaway. Git Bash (which runs Claude's
+# Bash commands) starts git, npm, node and tests with CREATE_BREAKAWAY_FROM_JOB whenever the job allows it, which
+# left most of a session's work uncounted (measured 11-29: a test run of ~4 cores credited to no session). Without
+# the permission Git Bash does not ask and its children start normally inside the job. <AllowBreakaway> 1 restores
+# 0.3 behaviour, for a program that insists on leaving. Every process the session starts afterwards joins the job by itself, also
 # when its parent shell exits. Windows then totals the CPU time of every member, ended ones included, which
 # a periodic process list cannot see. The keeper holds the job's only handle: a job lives only while a handle is
 # open, so the keeper stays for the session's life and ends when the root process ends.
@@ -12,7 +15,7 @@
 #   { v: 1, t: "<FILETIME now>", cpu: "<100 ns, user + kernel, all members ever>", active: n, members: n, ws: bytes,
 #     assigned: n, failed: n, pids: [current member pids], unread: [members whose working set could not be read] }
 # On a failure before the first line: { v: 1, error: "<what>" }, exit code 1. Reads processes; changes nothing else.
-param([int]$RootPid, [string]$RootCreated, [int]$EverySec = 15)
+param([int]$RootPid, [string]$RootCreated, [int]$EverySec = 15, [int]$AllowBreakaway = 0)
 $ErrorActionPreference = 'Stop'
 
 function Stop-Keeper([string]$why) {
@@ -106,8 +109,8 @@ for ($i = 0; $i -lt $members.Count; $i++) {
 
 $job = [ChaosGuardianJob]::CreateJobObjectW([IntPtr]::Zero, "Local\chaos-guardian-$RootPid-$RootCreated")
 if ($job -eq [IntPtr]::Zero) { Stop-Keeper "job not created ($([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
-# Before anything joins: a job that refused breakaway could stop a program from starting. Never assign without it.
-if (-not [ChaosGuardianJob]::AllowBreakaway($job)) { [void][ChaosGuardianJob]::CloseHandle($job); Stop-Keeper "breakaway not allowed ($([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
+# Opt-in (0.3 behaviour): set before anything joins.
+if ($AllowBreakaway -eq 1 -and -not [ChaosGuardianJob]::AllowBreakaway($job)) { [void][ChaosGuardianJob]::CloseHandle($job); Stop-Keeper "breakaway not allowed ($([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
 $assigned = 0
 $failed = 0
 $rootIn = $false
