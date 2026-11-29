@@ -1,6 +1,6 @@
 {
   "name": "chaos-guardian",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "See how much CPU and memory each Claude Code session takes, get warned when the computer stays overloaded, and, with the opt-in guardian, close processes that ended sessions left behind.",
   "author": { "name": "SkillEra IO, LLC", "url": "https://skillera.io" },
   "license": "MIT",
@@ -23,6 +23,12 @@
       "title": "Show other sessions",
       "description": "List your other open sessions' CPU and memory under this session's row.",
       "default": false
+    },
+    "jobAccounting": {
+      "type": "boolean",
+      "title": "Count every process (Windows)",
+      "description": "Put this session's Claude process in a Windows job object that only counts (no limits), so CPU from short commands and from processes whose shell exited is included. Costs one small PowerShell helper (~80 MB) per session. Off: sampled processes only, shown as ≈.",
+      "default": true
     },
     "guardian": {
       "type": "boolean",

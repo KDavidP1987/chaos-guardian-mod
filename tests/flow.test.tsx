@@ -89,7 +89,8 @@ test('the band shows this session’s share after two samples; /load lists it; n
     // Samples at T0+1 s and T0+300 s: node 310 used 60 s of CPU over 299 s on 4 cores = 5.02 %;
     // machine CPU 100 × (1 − 600/1000) = 40 %; memory 500 + 600 + 80 MB = 1.2 GB of 16 GB = 7.2 %.
     const text = (await ui.find({ type: 'Text', text: /this session/ }))?.text ?? ''
-    expect(text).toBe('⚙ this session: CPU 5.0% (avg 5.0%) · mem 1.2 GB 7.2% (avg 7.2%) · computer CPU 40% · mem 50%')
+    // No job keeper in this test (its spawn fails), so the figure is sampled processes only: marked ≈.
+    expect(text).toBe('⚙ this session: CPU ≈5.0% (avg 5.0%) · mem 1.2 GB 7.2% (avg 7.2%) · computer CPU 40% · mem 50%')
     await ui.unmount()
   }
   const slot = JSON.parse(files.get(`${BASE}/sessions/slot-00.json`)!) as Slot
@@ -97,6 +98,122 @@ test('the band shows this session’s share after two samples; /load lists it; n
   expect(slot.tree.length).toBe(3)
   const out = await $.command.run({ command: 'load', args: '' } as any)
   expect(String((out as { text?: string }).text)).toContain('my-project')
+})
+
+test('job keeper: the band counts the job’s CPU, ended processes included, and its members’ memory', { options: { intervalMinutes: 5 } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const calls: Call[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, calls, [sample(100, '1000', '2000', false), sample(100, '1600', '3000', false)])
+  // The keeper's stream: lines the test releases one at a time.
+  const lines: string[] = []
+  let wake: (() => void) | null = null
+  const push = (line: string) => {
+    lines.push(`${line}\n`)
+    wake?.()
+  }
+  const spawned: string[][] = []
+  on('process.spawn', async function* (_: unknown, e: { argv: string[] }) {
+    spawned.push(e.argv)
+    for (;;) {
+      while (lines.length > 0) yield { stream: 'stdout', text: lines.shift()! }
+      await new Promise<void>(r => { wake = r })
+    }
+  })
+  const keeper = (cpuSec: number, tMs: number) =>
+    JSON.stringify({ v: 1, t: ft(tMs), cpu: String(cpuSec * 1e7), active: 6, members: 6, ws: 2 * 1024 ** 3, assigned: 4, failed: 0, pids: [100, 310, 900, 777] })
+  push(keeper(100, T0))
+  await $.session.start({ cwd: '/work/my-project', surface: 'terminal', isInteractive: true } as any)
+  const args = spawned[0] ?? []
+  expect(String(args[args.length - 4]).endsWith('keeper-windows.ps1')).toBe(true)
+  expect(args.slice(-3)).toEqual(['100', ft(T0 - 60 * MIN), '15'])
+  await clock.advance(1_000)
+  await clock.advance(4 * MIN + 30_000)
+  // Between the two samples the dev server (310) used no CPU, but the job counted 90 s: short commands that ended.
+  push(keeper(190, T0 + 5 * MIN))
+  // A reading 25 s after the snapshot (a 6 GB process started since) must not stand for the snapshot.
+  push(keeper(400, T0 + 5 * MIN + 25_000).replace(String(2 * 1024 ** 3), String(6 * 1024 ** 3)))
+  await clock.advance(30_000)
+  expect(calls.filter(c => c.script === 'windows.ps1').length).toBe(2)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  // 90 s over 300 s on 4 cores = 7.5 %; memory = the job's 2 GB of 16 GB = 12.5 %.
+  const text = (await ui.find({ type: 'Text', text: /this session/ }))?.text ?? ''
+  expect(text).toBe('⚙ this session: CPU 7.5% (avg 7.5%) · mem 2.0 GB 13% (avg 13%) · computer CPU 40% · mem 50%')
+  await ui.unmount()
+  // The slot file is written at the start of the next tick.
+  await clock.advance(30_000)
+  const slot = JSON.parse(files.get(`${BASE}/sessions/slot-00.json`)!) as Slot
+  expect(slot.load?.source).toBe('job')
+  expect(slot.tree.length).toBe(3)
+  // Every session's figures are for the latest check now: 40 % − 7.5 % = 32.5 % outside.
+  const report = String(((await $.command.run({ command: 'load', args: '' } as any)) as { text?: string }).text)
+  expect(report).toContain('Outside these sessions: CPU 33%')
+  // A session whose figures are from an earlier check: outside is not computed from mixed intervals.
+  files.set(`${BASE}/sessions/slot-09.json`, JSON.stringify({ ...slot, sessionId: 'other', name: 'other', rootPid: 4242, load: { ...slot.load!, at: T0 + 1_000 } }))
+  const mixed = String(((await $.command.run({ command: 'load', args: '' } as any)) as { text?: string }).text)
+  expect(mixed).toContain('known once every session has read the latest check')
+})
+
+test('a session started inside this one: its figures for the same snapshot come off, after waiting for them', { options: { intervalMinutes: 5 } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const calls: Call[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, calls, [sample(100, '1000', '2000', false), sample(100, '1600', '3000', false)])
+  const lines: string[] = []
+  let wake: (() => void) | null = null
+  const push = (line: string) => {
+    lines.push(`${line}\n`)
+    wake?.()
+  }
+  on('process.spawn', async function* () {
+    for (;;) {
+      while (lines.length > 0) yield { stream: 'stdout', text: lines.shift()! }
+      await new Promise<void>(r => { wake = r })
+    }
+  })
+  const keeper = (cpuSec: number, tMs: number) =>
+    JSON.stringify({ v: 1, t: ft(tMs), cpu: String(cpuSec * 1e7), active: 6, members: 6, ws: 2 * 1024 ** 3, assigned: 4, failed: 0, pids: [100, 310, 900] })
+  // The inner session's Claude process is pid 310 inside this session's tree.
+  const inner = (loadAt: number, beat: number): Slot => ({
+    v: 1, sessionId: 'inner-session', name: 'inner', cwd: '/w/inner', rootPid: 310, rootCreated: ft(T0 - 50 * MIN),
+    startedAt: T0 - 50 * MIN, heartbeatAt: beat, tree: [], load: { at: loadAt, cpu: 2.5, mem: 512 * 1024 ** 2, memPct: 3.125, ioRate: null, count: 1, source: 'job' },
+  })
+  // A third level: a session inside the inner one (pid 900, also in this session's tree). The inner session's
+  // figures already exclude it, so this one subtracts both: inner-exclusive + innermost = inner-inclusive.
+  const innermost = (loadAt: number, beat: number): Slot => ({
+    v: 1, sessionId: 'innermost-session', name: 'innermost', cwd: '/w/innermost', rootPid: 900, rootCreated: ft(T0),
+    startedAt: T0, heartbeatAt: beat, tree: [], load: { at: loadAt, cpu: 1, mem: 256 * 1024 ** 2, memPct: 1.5625, ioRate: null, count: 1, source: 'job' },
+  })
+  push(keeper(100, T0))
+  await $.session.start({ cwd: '/work/my-project', surface: 'terminal', isInteractive: true } as any)
+  await clock.advance(1_000)
+  await clock.advance(4 * MIN + 30_000)
+  push(keeper(190, T0 + 5 * MIN))
+  // Its figures are still for the previous snapshot when this session reads the new one.
+  files.set(`${BASE}/sessions/slot-07.json`, JSON.stringify(inner(T0 + 1_000, T0 + 4 * MIN + 30_000)))
+  files.set(`${BASE}/sessions/slot-08.json`, JSON.stringify(innermost(T0 + 5 * MIN, T0 + 4 * MIN + 30_000)))
+  await clock.advance(30_000)
+  expect(calls.filter(c => c.script === 'windows.ps1').length).toBe(2)
+  files.set(`${BASE}/sessions/slot-07.json`, JSON.stringify(inner(T0 + 5 * MIN, T0 + 5 * MIN + 10_000)))
+  await clock.advance(30_000)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  // 7.5 % − 2.5 % − 1 % = 4.0 %; 2 GB − 0.5 GB − 0.25 GB = 1.25 GB of 16 GB = 7.8 %.
+  const text = (await ui.find({ type: 'Text', text: /this session/ }))?.text ?? ''
+  expect(text).toBe('⚙ this session: CPU 4.0% (avg 4.0%) · mem 1.3 GB 7.8% (avg 7.8%) · computer CPU 40% · mem 50%')
+  await ui.unmount()
+})
+
+test('job accounting off: no keeper is started', { options: { intervalMinutes: 5, jobAccounting: false } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const calls: Call[] = []
+  mock.clock(on, { now: T0 })
+  engine(on, files, calls, [])
+  let spawned = 0
+  on('process.spawn', async function* () {
+    spawned++
+  })
+  await $.session.start({ cwd: '/work/my-project', surface: 'terminal', isInteractive: true } as any)
+  expect(spawned).toBe(0)
 })
 
 test('guardian: an ended session’s leftover is closed after the grace, never before; live processes are not sent', { options: { intervalMinutes: 2, guardian: true, orphanGraceMinutes: 4 } }, async ($, on) => {

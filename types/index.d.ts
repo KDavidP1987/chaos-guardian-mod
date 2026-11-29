@@ -84,6 +84,8 @@ export type Load = {
   memPct: number
   ioRate: number | null
   count: number
+  /** 'job': from the session's Windows job (every process it ran, ended ones too); 'tree': sampled processes only. */
+  source?: 'job' | 'tree'
 }
 
 /** Time-weighted running average since the session started. */

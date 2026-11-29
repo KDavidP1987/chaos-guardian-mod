@@ -7,7 +7,7 @@
       "name": "chaos-guardian",
       "source": "./",
       "description": "See how much CPU and memory each Claude Code session takes, get warned when the computer stays overloaded, and, with the opt-in guardian, close processes that ended sessions left behind.",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "category": "productivity"
     }
   ]

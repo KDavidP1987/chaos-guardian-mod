@@ -178,6 +178,117 @@ export function treeOf(procs: Proc[], root: { pid: number; created: string }): P
   return out
 }
 
+/**
+ * A session's processes: its tree, plus what was the session's before and still runs (same pid and creation time),
+ * plus the Windows job's members, plus every descendant of those. Windows never reparents, so a process whose
+ * shell exited falls out of the tree walk; these keep it counted.
+ */
+export function sessionTree(procs: Proc[], root: { pid: number; created: string }, previous: Iterable<string>, jobPids: Iterable<number> = []): Proc[] {
+  const base = treeOf(procs, root)
+  const top = base[0]
+  if (top === undefined) return []
+  const out = [...base]
+  const seen = new Set(base.map(keyOf))
+  const add = (p: Proc) => {
+    if (seen.has(keyOf(p))) return
+    seen.add(keyOf(p))
+    out.push(p)
+  }
+  const byKey = new Map(procs.map(p => [keyOf(p), p]))
+  for (const key of previous) {
+    const p = byKey.get(key)
+    if (p !== undefined) add(p)
+  }
+  const map = byPid(procs)
+  for (const pid of jobPids) {
+    const p = map.get(pid)
+    // A job member is never older than the session's root (a reused pid would be).
+    if (p !== undefined && (top.createdMs === 0 || p.createdMs === 0 || p.createdMs >= top.createdMs)) add(p)
+  }
+  const kids = new Map<number, Proc[]>()
+  for (const p of procs) {
+    const list = kids.get(p.ppid)
+    if (list) list.push(p)
+    else kids.set(p.ppid, [p])
+  }
+  for (let i = base.length; i < out.length; i++) {
+    const parent = out[i]!
+    for (const c of kids.get(parent.pid) ?? []) if (isParentOf(parent, c)) add(c)
+  }
+  return out
+}
+
+// ── the Windows job keeper ──────────────────────────────────────────────────────────────────────────────────────
+
+/** One line of sampler/keeper-windows.ps1: the job's totals at `t` (FILETIME ticks). */
+export type KeeperReading = {
+  t: string; cpu: string; active: number; members: number; ws: number; assigned: number; failed: number; pids: number[]
+  /** Members whose working set could not be read (not in `ws`). */
+  unread: number[]
+}
+
+/** A keeper line, `{ error }` when it says why it stopped, or null for anything else. */
+export function parseKeeper(line: string): KeeperReading | { error: string } | null {
+  try {
+    const o = JSON.parse(line.trim()) as Record<string, unknown>
+    if (o.v !== 1) return null
+    if (typeof o.error === 'string') return { error: o.error.slice(0, 120) }
+    const isTicks = (s: unknown): s is string => typeof s === 'string' && /^\d{1,20}$/.test(s)
+    const isCount = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 0
+    if (!isTicks(o.t) || !isTicks(o.cpu) || !isCount(o.active) || !isCount(o.members) || !isNonNeg(o.ws) || !isCount(o.assigned) || !isCount(o.failed)) return null
+    const isPids = (a: unknown): a is number[] => Array.isArray(a) && a.length <= 8192 && a.every(p => Number.isInteger(p) && p > 0)
+    if (!isPids(o.pids)) return null
+    // `unread` is absent from older keepers: none.
+    const unread = o.unread === undefined ? [] : o.unread
+    if (!isPids(unread)) return null
+    return { t: o.t, cpu: o.cpu, active: o.active, members: o.members, ws: o.ws as number, assigned: o.assigned, failed: o.failed, pids: o.pids, unread }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The session's share of the whole machine between two keeper readings: Δ job CPU time / Δ wall time / cores.
+ * Null when it cannot be known: no earlier reading, time not moving forward, or a counter that went backwards
+ * (a new job after a reload).
+ */
+export function keeperCpu(prev: KeeperReading | null, cur: KeeperReading, cores: number): number | null {
+  if (prev === null || !(cores > 0)) return null
+  try {
+    const dCpu = Number(BigInt(cur.cpu) - BigInt(prev.cpu))
+    const dT = Number(BigInt(cur.t) - BigInt(prev.t))
+    if (!(dT > 0) || dCpu < 0) return null
+    return clamp((dCpu / dT / cores) * 100)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The newest keeper reading taken at or before `atMs` (epoch ms), if one is within `toleranceMs`: session CPU is
+ * measured between the readings at the two ends of the snapshot's own interval, so it covers the same period as
+ * the computer's figure, however late the session reads the snapshot; nothing after the snapshot stands for it.
+ */
+export function keeperAt(readings: readonly KeeperReading[], atMs: number, toleranceMs: number): KeeperReading | null {
+  let best: KeeperReading | null = null
+  let bestGap = Infinity
+  for (const r of readings) {
+    const gap = atMs - fileTimeToMs(r.t)
+    if (gap >= 0 && gap <= toleranceMs && gap < bestGap) {
+      best = r
+      bestGap = gap
+    }
+  }
+  return best
+}
+
+/** Computer CPU not used by any open Claude session (other programs, and on macOS short-lived session work). */
+export function outsideSessions(machineCpu: number | null, loads: (Load | null)[]): number | null {
+  if (machineCpu === null) return null
+  const known = loads.filter((l): l is Load => l !== null && l.cpu !== null)
+  return clamp(machineCpu - known.reduce((s, l) => s + (l.cpu ?? 0), 0))
+}
+
 // ── deltas ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** Whether two samples are close enough apart for rates: a quarter to three times the interval. */
@@ -210,7 +321,15 @@ export function nextSnapshot(raw: Raw, prev: Snapshot | null, at: number, holder
   let matched = 0
   const procs = raw.procs.map(p => {
     const old = before.get(keyOf(p))
-    if (old === undefined || !usable) return { ...p }
+    if (!usable) return { ...p }
+    if (old === undefined) {
+      // Started since the previous reading: all the CPU time it has used fell inside this interval.
+      if (!(p.createdMs > prev!.at && p.createdMs <= at)) return { ...p }
+      const cpuPct = clamp((p.cpuSec / gapSec / raw.cores) * 100)
+      machineFromProcs += cpuPct
+      matched++
+      return { ...p, cpuPct }
+    }
     const dCpu = p.cpuSec - old.cpuSec
     if (dCpu < 0) return { ...p }
     const cpuPct = clamp((dCpu / gapSec / raw.cores) * 100)
@@ -246,18 +365,54 @@ export function nextSnapshot(raw: Raw, prev: Snapshot | null, at: number, holder
 
 // ── per-session load and its average ────────────────────────────────────────────────────────────────────────────
 
-export function loadOf(snap: Snapshot, tree: Proc[]): Load {
-  const known = tree.filter(p => p.cpuPct !== null)
-  const mem = tree.reduce((s, p) => s + p.mem, 0)
+/**
+ * A session's load at one snapshot. With a job reading (`job`), CPU covers every process the session ran in the
+ * interval, ended ones included, and memory every live member; without one, the tree's processes as sampled.
+ */
+/** `unread`: members whose memory the keeper could not read; their sampled memory is used instead. */
+export type JobFigures = { cpu: number | null; ws: number; members: number; pids: Iterable<number>; unread?: Iterable<number> }
+
+export function loadOf(snap: Snapshot, tree: Proc[], job: JobFigures | null = null): Load {
+  const sum = (ps: Proc[]) => {
+    const known = ps.filter(p => p.cpuPct !== null)
+    return { cpu: known.length > 0 ? known.reduce((s, p) => s + (p.cpuPct ?? 0), 0) : null, mem: ps.reduce((s, p) => s + p.mem, 0) }
+  }
   const rates = tree.filter(p => p.ioRate !== null)
+  const all = sum(tree)
+  // With a job: its totals, plus the tree's processes that are not members (they would not join, or left with
+  // breakaway); members are never counted twice. CPU and memory are taken from the job independently: memory
+  // needs one reading, CPU two.
+  const members = job !== null ? new Set(job.pids) : null
+  const outside = members !== null ? tree.filter(p => !members.has(p.pid)) : tree
+  const extra = sum(outside)
+  const isJobCpu = job !== null && job.cpu !== null
+  const unread = new Set(job?.unread ?? [])
+  const unreadMem = members !== null ? tree.filter(p => members.has(p.pid) && unread.has(p.pid)).reduce((s, p) => s + p.mem, 0) : 0
+  const mem = job !== null ? job.ws + extra.mem + unreadMem : all.mem
+  const cpu = isJobCpu ? job.cpu! + (extra.cpu ?? 0) : tree.length > 0 ? all.cpu : null
   return {
     at: snap.at,
-    cpu: tree.length > 0 && known.length > 0 ? known.reduce((s, p) => s + (p.cpuPct ?? 0), 0) : null,
+    cpu: cpu === null ? null : clamp(cpu),
     mem,
-    memPct: (mem / snap.memTotal) * 100,
+    memPct: Math.min(100, (mem / snap.memTotal) * 100),
     ioRate: rates.length > 0 ? rates.reduce((s, p) => s + (p.ioRate ?? 0), 0) : null,
-    count: tree.length,
+    count: job !== null ? job.members + outside.length : tree.length,
+    // Exact only when nothing outside the job has unknown CPU; otherwise the figure is a lower bound (≈).
+    source: isJobCpu && outside.every(p => p.cpuPct !== null) ? 'job' : 'tree',
   }
+}
+
+/**
+ * A session started inside this one (its Claude process is in this session's tree or job) is counted in both:
+ * its own figures come off this one's, never below zero.
+ */
+export function withoutNested(load: Load, inner: Load[], memTotal: number): Load {
+  if (inner.length === 0) return load
+  const cpu = load.cpu === null ? null : Math.max(0, load.cpu - inner.reduce((s, l) => s + (l.cpu ?? 0), 0))
+  const mem = Math.max(0, load.mem - inner.reduce((s, l) => s + l.mem, 0))
+  // An inner figure that is not exact makes the difference not exact either.
+  const isExact = load.source === 'job' && inner.every(l => l.source === 'job' && l.cpu !== null)
+  return { ...load, cpu, mem, memPct: Math.min(100, (mem / memTotal) * 100), source: isExact ? 'job' : 'tree' }
 }
 
 /** Adds one snapshot's load to the running average, once per snapshot; a gap over 3 intervals is not covered. */
@@ -324,7 +479,7 @@ const isLoad = (v: unknown, at: number): boolean => {
   if (!isObj(v)) return false
   const l = v as unknown as Load
   return isTime(l.at, at) && isPctOrNull(l.cpu) && isNonNeg(l.mem) && isNonNeg(l.memPct) && (l.ioRate === null || isNonNeg(l.ioRate)) &&
-    Number.isInteger(l.count) && l.count >= 0
+    Number.isInteger(l.count) && l.count >= 0 && (l.source === undefined || l.source === 'job' || l.source === 'tree')
 }
 
 const isProc = (p: unknown): boolean => {
@@ -403,6 +558,8 @@ export function findOrphans(snap: Snapshot, slots: Slot[], claude: Set<number>, 
   const needed = Math.max(2, Math.ceil(cfg.orphanGraceMs / snap.intervalMs - 0.25) + 1)
   const byKey = new Map(snap.procs.map(p => [keyOf(p), p]))
   const live = liveTreeKeys(snap, claude)
+  // What a live session counts as its own (a detached process included) is never another session's orphan.
+  for (const s of slots) if (!isSlotEnded(s, at)) for (const key of s.tree) live.add(key)
   const orphans: Snapshot['orphans'] = {}
   const due: OrphanResult['due'] = []
   for (const s of slots) {
@@ -487,8 +644,10 @@ export function bandText(b: BandInput) {
   if (b.load === null) return '⚙ this session: measuring…'
   const avgCpu = averageCpu(b.average)
   const avgMem = averageMem(b.average)
+  // ≈: counted from sampled processes only (no job), so work that started and ended between checks is missing.
+  const approx = b.load.source === 'job' ? '' : '≈'
   const parts = [
-    `CPU ${pct(b.load.cpu)}${avgCpu !== null ? ` (avg ${pct(avgCpu)})` : ''}`,
+    `CPU ${approx}${pct(b.load.cpu)}${avgCpu !== null ? ` (avg ${pct(avgCpu)})` : ''}`,
     `mem ${bytes(b.load.mem)} ${pct(b.load.memPct)}${avgMem !== null ? ` (avg ${pct(avgMem)})` : ''}`,
   ]
   if (b.showIo) parts.push(`I/O ${rate(b.load.ioRate)}`)

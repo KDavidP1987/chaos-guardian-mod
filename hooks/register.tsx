@@ -4,9 +4,10 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { Average, Flag, Lease, Proc, Slot, Snapshot } from '../types'
 import {
   addToAverage, asSlot, asSnapshot, bandText, bytes, decideLease, findIdle, findOrphans, findRoot, isSlotEnded,
-  keyOf, loadOf, minutes, nextSnapshot, parseMac, parseProtected, parseWindows, pct, shortId, sustained, treeOf,
+  keeperAt, keeperCpu, keyOf, loadOf, minutes, nextSnapshot, outsideSessions, parseKeeper, parseMac, parseProtected,
+  parseWindows, pct, sessionTree, shortId, sustained, treeOf, withoutNested,
 } from './core'
-import type { GuardianConfig, Raw } from './core'
+import type { GuardianConfig, KeeperReading, Raw } from './core'
 
 type Engine = EngineInterface
 
@@ -14,6 +15,13 @@ const SLOTS = 40
 const TICK_MS = 30_000
 const SAMPLE_TIMEOUT_MS = 20_000
 const JOURNAL_LINES = 500
+const KEEPER_EVERY_SEC = 15
+/** A keeper reading older than this is not used (the keeper stopped or stalled). */
+const KEEPER_STALE_MS = 4 * KEEPER_EVERY_SEC * 1000
+/** Readings kept: 20 minutes, more than the longest interval (15) plus a late read. */
+const KEEPER_HISTORY = (20 * 60) / KEEPER_EVERY_SEC
+/** How far from a snapshot's time a reading may be to stand for it: two keeper periods. */
+const KEEPER_MATCH_MS = 2 * KEEPER_EVERY_SEC * 1000
 
 const rootAtom = atom({ plugin: 'chaos-guardian', key: 'root' } as const, 'pending')
 const loadAtom = atom({ plugin: 'chaos-guardian', key: 'load' } as const, null)
@@ -44,6 +52,15 @@ const S = {
   isBusy: false,
   told: new Set<string>(),
   lastCost: null as null | { wallMs: number; at: number },
+  jobAccounting: true,
+  /** The keeper's newest reading and when it arrived; its readings of the last 20 minutes, oldest first. */
+  keeper: null as null | { reading: KeeperReading; gotAt: number },
+  keeperHistory: [] as KeeperReading[],
+  /** Ticks this session has waited for a nested session's figures for the current snapshot. */
+  nestedWaits: 0,
+  nestedWaitsFor: 0,
+  keeperState: 'off' as 'off' | 'starting' | 'running' | 'stopped',
+  keeperWhy: '',
 }
 
 const pad = (n: number) => String(n).padStart(2, '0')
@@ -136,6 +153,49 @@ async function discoverRoot($: Engine) {
     await writeSlot($)
   }
 }
+
+/**
+ * Windows: starts this session's job keeper (sampler/keeper-windows.ps1) for the session's life and keeps its
+ * newest reading. It runs once; when it stops, the session falls back to sampled processes (shown as ≈).
+ */
+function startKeeper($: Engine) {
+  if (!S.isWindows || !S.jobAccounting || S.root === null || S.keeperState !== 'off') return
+  S.keeperState = 'starting'
+  const root = S.root
+  void (async () => {
+    let buffer = ''
+    try {
+      const child = $.process.spawn({ argv: [...argv('keeper-windows.ps1'), String(root.pid), root.created, String(KEEPER_EVERY_SEC)] })
+      for await (const chunk of child) {
+        if (chunk.stream !== 'stdout') continue
+        buffer += chunk.text
+        if (buffer.length > 1_000_000) buffer = ''
+        let nl = buffer.indexOf('\n')
+        while (nl >= 0) {
+          const got = parseKeeper(buffer.slice(0, nl))
+          buffer = buffer.slice(nl + 1)
+          nl = buffer.indexOf('\n')
+          if (got === null) continue
+          if ('error' in got) {
+            S.keeperWhy = got.error
+            continue
+          }
+          S.keeper = { reading: got, gotAt: await $.clock.now() }
+          S.keeperHistory = [...S.keeperHistory, got].slice(-KEEPER_HISTORY)
+          S.keeperState = 'running'
+        }
+      }
+    } catch {
+      S.keeperWhy ||= 'the keeper could not start'
+    }
+    S.keeperState = 'stopped'
+    S.keeper = null
+    S.keeperHistory = []
+  })()
+}
+
+/** The keeper's reading when fresh, else null. */
+const freshKeeper = (at: number) => (S.keeper !== null && at - S.keeper.gotAt <= KEEPER_STALE_MS ? S.keeper.reading : null)
 
 async function readSnapshot($: Engine, at: number): Promise<Snapshot | null> {
   const base = await folder($)
@@ -265,9 +325,40 @@ async function consume($: Engine, at: number) {
   S.lastSeenSnapAt = snap.at
   await update($, machineAtom, () => ({ cpu: snap.cpu, memPct: (snap.memUsed / snap.memTotal) * 100, at: snap.at }))
   await update($, alertAtom, () => snap.alert)
-  const tree = S.root ? treeOf(snap.procs, S.root) : []
+  const job = freshKeeper(at)
+  const tree = S.root ? sessionTree(snap.procs, S.root, S.record.tree, job?.pids ?? []) : []
   if (S.root && tree.length > 0) {
-    const load = loadOf(snap, tree)
+    // CPU from the job over this snapshot's own interval (its previous reading to its own): every process the
+    // session ran in it, ended ones too.
+    // Memory and members come from the reading matched to the snapshot's time too, never a later one.
+    // Each end of the CPU window is the newest reading at or before that snapshot, so it sits up to one keeper
+    // period (15 s) early: work in those seconds counts in the neighbouring interval, never lost from the average.
+    const prevAt = snap.history.length >= 2 ? snap.history[snap.history.length - 2]!.at : null
+    const end = job !== null ? keeperAt(S.keeperHistory, snap.at, KEEPER_MATCH_MS) : null
+    const start = end !== null && prevAt !== null ? keeperAt(S.keeperHistory, prevAt, KEEPER_MATCH_MS) : null
+    const jobCpu = end !== null && start !== null && start !== end ? keeperCpu(start, end, snap.cores) : null
+    // Members at either end of the interval: a process alive at the snapshot that was in the job then is in one.
+    const own = loadOf(snap, tree, end !== null ? { cpu: jobCpu, ws: end.ws, members: end.members, pids: [...end.pids, ...(start?.pids ?? [])], unread: end.unread } : null)
+    // Sessions started inside this one are counted in it too: their own figures for this same snapshot come off.
+    // Every session whose root is anywhere in this tree comes off, each with its own exclusive figures, so deeper
+    // nesting adds up (A ⊃ B ⊃ C: B's figures exclude C, and C comes off too).
+    // An inner session writes its figures a tick after reading the snapshot, so this one waits up to two ticks.
+    // The wait is bounded on purpose: an inner session that has not ticked for a minute is stalled, this interval
+    // then counts it in both, and the next snapshot is right again.
+    const nested = (await readSlots($, at)).filter(s => s.sessionId !== S.record!.sessionId && !isSlotEnded(s, at) &&
+      s.rootPid !== S.root!.pid && tree.some(p => p.pid === s.rootPid && p.created === s.rootCreated))
+    const ready = nested.filter(s => s.load !== null && s.load.at === snap.at)
+    if (S.nestedWaitsFor !== snap.at) {
+      S.nestedWaitsFor = snap.at
+      S.nestedWaits = 0
+    }
+    if (ready.length < nested.length && S.nestedWaits < 2) {
+      S.nestedWaits++
+      S.lastSeenSnapAt = 0
+      return
+    }
+    S.nestedWaits = 0
+    const load = withoutNested(own, ready.map(s => s.load!), snap.memTotal)
     await update($, loadAtom, () => load)
     await update($, averageAtom, (a: Average | null) => addToAverage(a, load, snap.intervalMs))
     S.record = { ...S.record, tree: tree.map(keyOf), load }
@@ -351,13 +442,29 @@ async function loadReport($: Engine) {
   const slots = (await readSlots($, at)).filter(s => !isSlotEnded(s, at))
   const rows = slots
     .sort((a, b) => (b.load?.cpu ?? 0) - (a.load?.cpu ?? 0))
-    .map(s => `  ${s.sessionId === S.record?.sessionId ? '▸' : ' '} ${s.name.padEnd(28).slice(0, 28)} CPU ${pct(s.load?.cpu ?? null).padStart(5)}  mem ${(s.load ? bytes(s.load.mem) : 'n/a').padStart(7)} ${pct(s.load?.memPct ?? null).padStart(5)}  ${s.load?.count ?? 0} processes`)
+    .map(s => `  ${s.sessionId === S.record?.sessionId ? '▸' : ' '} ${s.name.padEnd(28).slice(0, 28)} CPU ${`${s.load && s.load.source !== 'job' ? '≈' : ''}${pct(s.load?.cpu ?? null)}`.padStart(6)}  mem ${(s.load ? bytes(s.load.mem) : 'n/a').padStart(7)} ${pct(s.load?.memPct ?? null).padStart(5)}  ${s.load?.count ?? 0} processes`)
   const age = minutes(at - snap.at)
   const cost = snap.cost.wallMs > 0 ? `sampler ${(snap.cost.wallMs / 1000).toFixed(1)} s per run, every ${minutes(snap.intervalMs)}` : ''
+  // Only figures for this same check: a session that has not read it yet would subtract another interval's CPU.
+  const isCurrent = slots.every(s => s.load === null || s.load.at === snap.at)
+  const outside = isCurrent ? outsideSessions(snap.cpu, slots.map(s => s.load)) : null
+  const approx = slots.some(s => s.load !== null && s.load.source !== 'job')
+  const keeper = !S.isWindows
+    ? ''
+    : !S.jobAccounting
+      ? 'This session: job accounting is off (settings), so its figures are sampled processes only (≈).'
+      : S.keeperState === 'running'
+        ? ''
+        : `This session: job accounting is ${S.keeperState}${S.keeperWhy ? ` (${S.keeperWhy})` : ''}, so its figures are sampled processes only (≈).`
   return [
     `Computer: CPU ${pct(snap.cpu)} · memory ${bytes(snap.memUsed)} of ${bytes(snap.memTotal)} (${pct((snap.memUsed / snap.memTotal) * 100)}) · read ${age} ago · ${cost}`,
     'Sessions (memory is resident; shared pages count in each process, so shares need not add up):',
     ...rows,
+    outside !== null
+      ? `Outside these sessions: CPU ${pct(outside)} (other programs${approx ? ', and short-lived work of sessions marked ≈' : ''})`
+      : isCurrent ? '' : 'Outside these sessions: known once every session has read the latest check (within a minute).',
+    approx ? '≈ = sampled processes only: work that started and ended between checks is not in that session’s figure.' : '',
+    keeper,
     snap.alert ? `⚠ ${snap.alert.cpu ? 'CPU' : 'memory'} at ${S.cfg.threshold}% or more since ${minutes(at - snap.alert.since)} ago` : '',
   ].filter(Boolean).join('\n')
 }
@@ -408,6 +515,7 @@ export const register: Register = (on, options) => {
   S.showOthers = options.showOtherSessions === true
   S.guardian = options.guardian === true
   S.tellClaude = options.tellClaude !== false
+  S.jobAccounting = options.jobAccounting !== false
   S.cfg = {
     orphanGraceMs: Math.max(2, Number(options.orphanGraceMinutes ?? 10) || 10) * 60_000,
     idleMs: Math.max(10, Number(options.idleMinutes ?? 30) || 30) * 60_000,
@@ -434,6 +542,7 @@ export const register: Register = (on, options) => {
     }
     await claim($, at)
     await discoverRoot($)
+    startKeeper($)
     $.clock.after(1_000, () => safeTick($))
     $.clock.every(TICK_MS, () => safeTick($))
     return result

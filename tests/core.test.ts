@@ -2,8 +2,8 @@ import { expect, test } from 'claude-code/testing'
 
 import {
   addToAverage, asSlot, asSnapshot, averageCpu, bandText, decideLease, fileTimeToMs, findIdle, findOrphans, findRoot,
-  isRateGap, keyOf, loadOf, nextSnapshot, parseCpuTime, parseMac, parseProtected, parseWindows, shortId, sustained,
-  treeOf, windowsCpu,
+  isRateGap, keeperAt, keeperCpu, keyOf, loadOf, nextSnapshot, outsideSessions, parseCpuTime, parseKeeper, parseMac,
+  parseProtected, parseWindows, sessionTree, shortId, sustained, treeOf, windowsCpu, withoutNested,
 } from '../hooks/core'
 import type { GuardianConfig, Raw } from '../hooks/core'
 import type { Proc, Slot, Snapshot } from '../types'
@@ -128,14 +128,145 @@ test('CPU %: delta over wall time over cores; first sample, pid reuse and odd ga
   const s2 = snapAt(baseRows({ n300: 10, n310: 80 }), T0 + 35 * MIN, s1, { cpuIdle: '1600', cpuStamp: '3000' })
   near(s2.procs.find(p => p.pid === 310)!.cpuPct, 5)
   near(s2.cpu, 40)
-  // pid 310 reused by a new process: no delta against the old one.
-  const reused = baseRows({ n300: 10, n310: 0 }).map(r => (r[0] === 310 ? row(310, 200, 'node.exe', T0 + 34 * MIN) : r))
-  expect(snapAt(reused, T0 + 35 * MIN, s1).procs.find(p => p.pid === 310)!.cpuPct).toBe(null)
+  // pid 310 reused by a new process: no delta against the old one; its own CPU (30 s, all in this interval) counts.
+  const reused = baseRows({ n300: 10, n310: 0 }).map(r => (r[0] === 310 ? row(310, 200, 'node.exe', T0 + 34 * MIN, 30) : r))
+  near(snapAt(reused, T0 + 35 * MIN, s1).procs.find(p => p.pid === 310)!.cpuPct, 2.5)
   // A gap of 20 min (> 3 intervals) is not a rate.
   expect(snapAt(baseRows(), T0 + 50 * MIN, s1).procs.every(p => p.cpuPct === null)).toBe(true)
   expect(isRateGap(IV, IV)).toBe(true)
   expect(isRateGap(IV / 5, IV)).toBe(false)
   expect(windowsCpu('5', '10', '4', '20')).toBe(null)
+})
+
+test('CPU %: a process started since the previous reading counts all its CPU; one only missed by it does not', () => {
+  const s1 = snapAt(baseRows(), T0 + 30 * MIN, null)
+  // node 320 started 2 min ago and has used 120 s: 120 / 300 / 4 = 10 %.
+  const rows = [...baseRows(), row(320, 100, 'node.exe', T0 + 33 * MIN, 120)]
+  const s2 = snapAt(rows, T0 + 35 * MIN, s1)
+  near(s2.procs.find(p => p.pid === 320)!.cpuPct, 10)
+  // A process older than the previous reading that it did not list: its CPU may predate the interval, so unknown.
+  const old = [...baseRows(), row(330, 100, 'node.exe', T0 + 20 * MIN, 120)]
+  expect(snapAt(old, T0 + 35 * MIN, s1).procs.find(p => p.pid === 330)!.cpuPct).toBe(null)
+  // No usable previous reading: still unknown.
+  expect(snapAt(rows, T0 + 35 * MIN, null).procs.find(p => p.pid === 320)!.cpuPct).toBe(null)
+})
+
+test('session tree: keeps a detached chain it saw before, adds job members, never an older reused pid', () => {
+  // claude 100 → bash 400 → node 410 (dev server); then bash 400 exits: node 410 has a dead parent.
+  const withShell = [...baseRows(), row(400, 100, 'bash.exe', T0 + 15 * MIN), row(410, 400, 'node.exe', T0 + 16 * MIN), row(420, 410, 'node.exe', T0 + 17 * MIN)]
+  const s1 = snapAt(withShell, T0 + 30 * MIN, null)
+  const root = { pid: 100, created: ft(T0) }
+  const before = sessionTree(s1.procs, root, []).map(keyOf)
+  expect(before.includes(`410@${ft(T0 + 16 * MIN)}`)).toBe(true)
+  const detached = withShell.filter(r => r[0] !== 400)
+  // A later child of the detached node (430) comes along as a descendant.
+  const s2 = snapAt([...detached, row(430, 410, 'node.exe', T0 + 32 * MIN)], T0 + 35 * MIN, s1)
+  expect(treeOf(s2.procs, root).some(p => p.pid === 410)).toBe(false)
+  const kept = sessionTree(s2.procs, root, before).map(p => p.pid)
+  expect([410, 420, 430].every(pid => kept.includes(pid))).toBe(true)
+  // A job member the walk cannot reach counts; a pid older than the root (a reused pid) does not.
+  const s3 = snapAt([...baseRows(), row(500, 9999, 'node.exe', T0 + 25 * MIN), row(510, 9999, 'node.exe', T0 - MIN)], T0 + 35 * MIN, s1)
+  const viaJob = sessionTree(s3.procs, root, [], [500, 510]).map(p => p.pid)
+  expect(viaJob.includes(500)).toBe(true)
+  expect(viaJob.includes(510)).toBe(false)
+  // No root, no tree.
+  expect(sessionTree(s3.procs, { pid: 100, created: 'other' }, before, [500])).toEqual([])
+})
+
+test('job keeper: lines parse strictly, CPU is Δ job time over Δ wall over cores, a reset is unknown', () => {
+  const line = (cpuSec: number, tMs: number, extra: Record<string, unknown> = {}) =>
+    JSON.stringify({ v: 1, t: ft(tMs), cpu: String(cpuSec * 1e7), active: 3, members: 3, ws: 2 * 1024 ** 3, assigned: 4, failed: 1, pids: [100, 300], ...extra })
+  const a = parseKeeper(line(100, T0))
+  const b = parseKeeper(line(400, T0 + IV))
+  if (a === null || b === null || 'error' in a || 'error' in b) throw new Error('keeper lines did not parse')
+  // 300 s of CPU over 300 s on 4 cores = 25 %.
+  near(keeperCpu(a, b, 4), 25)
+  expect(keeperCpu(null, b, 4)).toBe(null)
+  expect(keeperCpu(b, a, 4)).toBe(null)
+  const reset = parseKeeper(line(5, T0 + 2 * IV))
+  expect(reset !== null && !('error' in reset) && keeperCpu(b, reset, 4) === null).toBe(true)
+  expect(parseKeeper('{"v":1,"error":"root not assigned"}')).toEqual({ error: 'root not assigned' })
+  expect(parseKeeper(line(1, T0, { cpu: -5 }))).toBe(null)
+  expect(parseKeeper(line(1, T0, { pids: ['x'] }))).toBe(null)
+  expect(parseKeeper(line(1, T0, { unread: [0] }))).toBe(null)
+  const withUnread = parseKeeper(line(1, T0, { unread: [300] }))
+  expect(withUnread !== null && !('error' in withUnread) && withUnread.unread[0] === 300).toBe(true)
+  expect(a.unread).toEqual([])
+  expect(parseKeeper('not json')).toBe(null)
+  // Readings are matched to a snapshot's time: the newest at or before it within the tolerance, else none.
+  const history = [a, b, reset]
+  expect(keeperAt(history, T0 + IV + 10_000, 30_000)).toBe(b)
+  expect(keeperAt(history, T0 + IV / 2, 30_000)).toBe(null)
+  // A reading 5 s after the snapshot never stands for it, even when it is the closest.
+  const after = parseKeeper(line(500, T0 + IV + 5_000))
+  const before = parseKeeper(line(390, T0 + IV - 20_000))
+  if (after === null || before === null || 'error' in after || 'error' in before) throw new Error('keeper lines did not parse')
+  expect(keeperAt([before, after], T0 + IV, 30_000)).toBe(before)
+  expect(keeperAt([after], T0 + IV, 30_000)).toBe(null)
+  expect(keeperAt([], T0, 30_000)).toBe(null)
+})
+
+test('load from the job: covers ended work, memory of every member, never below what the tree saw', () => {
+  const s1 = snapAt(baseRows(), T0 + 30 * MIN, null)
+  const s2 = snapAt(baseRows({ n300: 10, n310: 80 }), T0 + 35 * MIN, s1)
+  const tree = treeOf(s2.procs, { pid: 100, created: ft(T0) })
+  const fromTree = loadOf(s2, tree)
+  expect(fromTree.source).toBe('tree')
+  const everyone = tree.map(p => p.pid)
+  const fromJob = loadOf(s2, tree, { cpu: 30, ws: 8 * 1024 ** 3, members: 12, pids: everyone })
+  expect(fromJob.source).toBe('job')
+  near(fromJob.cpu, 30)
+  expect(fromJob.mem).toBe(8 * 1024 ** 3)
+  expect(fromJob.count).toBe(12)
+  // Partial overlap: 310 (600 MB, 5 % CPU) and 900 (80 MB) would not join; members are not counted twice.
+  const partial = loadOf(s2, tree, { cpu: 1, ws: 2 * 1024 ** 3, members: 3, pids: [100, 200, 300] })
+  near(partial.cpu, 6)
+  expect(partial.mem).toBe(2 * 1024 ** 3 + (600 + 80) * 1024 ** 2)
+  expect(partial.count).toBe(5)
+  expect(partial.source).toBe('job')
+  // A process outside the job whose CPU is unknown (no delta yet): the figure is a lower bound, marked ≈.
+  const unknown = loadOf(s2, tree.map(p => (p.pid === 310 ? { ...p, cpuPct: null } : p)), { cpu: 1, ws: 1, members: 3, pids: [100, 200, 300] })
+  expect(unknown.source).toBe('tree')
+  // A member whose memory the keeper could not read (300: 400 MB) is counted from the sample, not as zero.
+  const unread = loadOf(s2, tree, { cpu: 1, ws: 2 * 1024 ** 3, members: 3, pids: [100, 200, 300], unread: [300] })
+  expect(unread.mem).toBe(2 * 1024 ** 3 + (600 + 80 + 400) * 1024 ** 2)
+  near(unread.cpu, 6)
+  // A job without a CPU delta yet (one reading so far) still gives memory; CPU then comes from the tree (≈).
+  const firstReading = loadOf(s2, tree, { cpu: null, ws: 8 * 1024 ** 3, members: 12, pids: everyone })
+  expect(firstReading.source).toBe('tree')
+  expect(firstReading.mem).toBe(8 * 1024 ** 3)
+  near(firstReading.cpu, 5)
+  // A session started inside this one comes off this one's figures, never below zero.
+  const inner = { ...fromTree, cpu: 10, mem: 3 * 1024 ** 3 }
+  const outer = withoutNested(fromJob, [inner], s2.memTotal)
+  near(outer.cpu, 20)
+  expect(outer.mem).toBe(5 * 1024 ** 3)
+  near(outer.memPct, (5 / 16) * 100)
+  expect(withoutNested(fromJob, [{ ...inner, cpu: 99, mem: 99 * 1024 ** 3 }], s2.memTotal).cpu).toBe(0)
+  expect(withoutNested(fromJob, [], s2.memTotal)).toEqual(fromJob)
+  // An inner figure that is approximate (or unknown) makes the outer one approximate.
+  expect(withoutNested(fromJob, [{ ...inner, source: 'job' }], s2.memTotal).source).toBe('job')
+  expect(withoutNested(fromJob, [{ ...inner, source: 'tree' }], s2.memTotal).source).toBe('tree')
+  expect(withoutNested(fromJob, [{ ...inner, source: 'job', cpu: null }], s2.memTotal).source).toBe('tree')
+  near(outsideSessions(82, [{ ...fromJob, cpu: 30 }, { ...fromTree, cpu: 12 }, null]), 40)
+  expect(outsideSessions(null, [fromJob])).toBe(null)
+  expect(outsideSessions(10, [{ ...fromJob, cpu: 30 }])).toBe(0)
+})
+
+test('orphans: a process a live session counts as its own is never an ended session’s orphan', () => {
+  const rows = [row(4, 0, 'System', T0 - 9_000_000), row(700, 9999, 'node.exe', T0 + 5 * MIN, 0, 900 * 1024 ** 2)]
+  const key = `700@${ft(T0 + 5 * MIN)}`
+  const ended = slot({ sessionId: 'gone', rootPid: 600, rootCreated: ft(T0), endedAt: T0 + 6 * MIN, heartbeatAt: T0 + 6 * MIN, tree: [key] })
+  const live = slot({ sessionId: 'alive', heartbeatAt: T0 + 60 * MIN, startedAt: T0 + 50 * MIN, tree: [key] })
+  let snap = snapAt(rows, T0 + 40 * MIN, null)
+  for (let t = 40; t <= 55; t += 5) {
+    const next = snapAt(rows, T0 + t * MIN, t === 40 ? null : snap)
+    next.orphans = findOrphans(next, [ended], new Set(), cfg, T0 + t * MIN).orphans
+    snap = next
+  }
+  const last = snapAt(rows, T0 + 60 * MIN, snap)
+  expect(findOrphans(last, [ended], new Set(), cfg, T0 + 60 * MIN).due.length).toBe(1)
+  expect(findOrphans(last, [ended, live], new Set(), cfg, T0 + 60 * MIN).due.length).toBe(0)
 })
 
 test('idle: quiet in every sample sets idleSince; any CPU resets it', () => {
@@ -357,6 +488,8 @@ test('band text', () => {
   expect(bandText({ load: null, average: null, machine: null, showIo: false, isRootKnown: true })).toBe('⚙ this session: measuring…')
   expect(bandText({ load, average: null, machine: null, showIo: false, isRootKnown: false })).toContain('n/a')
   const text = bandText({ load, average: { cpuWeighted: 630, cpuSeconds: 300, memWeighted: 570, memSeconds: 300, lastAt: T0 }, machine: { cpu: 41.4, memPct: 53.8 }, showIo: true, isRootKnown: true })
-  expect(text).toBe('⚙ this session: CPU 3.2% (avg 2.1%) · mem 1.4 GB 2.2% (avg 1.9%) · I/O 2 KB/s · computer CPU 41% · mem 54%')
+  expect(text).toBe('⚙ this session: CPU ≈3.2% (avg 2.1%) · mem 1.4 GB 2.2% (avg 1.9%) · I/O 2 KB/s · computer CPU 41% · mem 54%')
+  const exact = bandText({ load: { ...load, source: 'job' }, average: null, machine: null, showIo: false, isRootKnown: true })
+  expect(exact).toBe('⚙ this session: CPU 3.2% · mem 1.4 GB 2.2%')
   expect(keyOf({ pid: 1, created: 'x' })).toBe('1@x')
 })

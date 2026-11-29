@@ -33,7 +33,7 @@ chaos-guardian adds one row above the prompt in every session:
 
 | | |
 |---|---|
-| **Per-session load** | CPU % of the machine and resident memory for the session's whole process tree. |
+| **Per-session load** | CPU % of the machine and resident memory for everything the session runs, its sub-agents' commands included. On Windows that covers short commands that started and ended between checks, too. |
 | **Averages, not just snapshots** | A time-weighted average since the session started, kept across reloads. |
 | **You choose how often** | Every 2 to 15 minutes (5 by default). One session measures for all of them. |
 | **Overload warning** | CPU or memory over your threshold for your window, shown in every session, one notice per episode. |
@@ -76,6 +76,7 @@ Settings live in `/config` under chaos-guardian:
 | **Check every (minutes)** | 5 | How often the computer is measured, 2 to 15. |
 | **Show disk I/O** | off | Adds this session's disk reads and writes per second (Windows). |
 | **Show other sessions** | off | Lists your other sessions under this one's row. |
+| **Count every process (Windows)** | on | Counts short commands and detached processes exactly (see *How it works*). Off: sampled processes only, shown with `≈`. |
 | **Guardian** | off | Turns on orphan cleanup and the idle-process report. The overload warning is always on. |
 | **Tell Claude about idle processes** | on | With the guardian on, gives the session's Claude a short note when its own processes sit idle. |
 | **Orphan grace (minutes)** | 10 | How long a leftover process must stay before it is closed. |
@@ -117,10 +118,29 @@ measuring session closes, another takes over within about 90 seconds.
 CPU is the share of all cores over the last interval. Memory is resident memory: pages shared between programs
 count in each one, so session shares need not add up to the computer's total.
 
+A process listing every few minutes misses most of a coding session's work. Test runs, builds, type checks and
+git commands, many of them started by sub-agents, begin and end between two listings. On Windows, a process
+whose shell has exited also loses its link to the session. On one busy PC, the listing alone accounted for
+under a third of the CPU the sessions used. So on Windows each session also starts a small helper, the job
+keeper (`sampler/keeper-windows.ps1`, Windows PowerShell). It puts the session's Claude process and its current
+children into a [Windows job object](https://learn.microsoft.com/windows/win32/procthread/job-objects) and reads
+the job's totals every 15 seconds. Every process the session starts afterwards joins the job by itself, and
+Windows counts the CPU time of every member, ended ones included.
+
+- The job only counts. It sets no limits, closes nothing, and ends with the session.
+- The keeper uses about 100 MB of memory and a second of CPU at start, then almost nothing.
+- Turn it off with **Count every process**. The row then marks CPU with `≈`, and `/load` says so.
+
+On macOS there is no job object. The row shows `≈` there too, and `/load` shows how much of the computer's CPU no
+open session accounts for.
+
 ## Questions
 
 **Does it slow my computer down?** One measurement takes one to two seconds, shared by all sessions.
 `/load` shows its actual cost.
+
+**What does `≈` mean?** That session's figure comes from the periodic listing alone: work that started and
+ended between two listings is missing from it. `/load` gives the reason.
 
 **Why does my row say n/a?** The session's Claude process could not be found, so its numbers would be guesses.
 The guardian never acts on a session it cannot identify.
