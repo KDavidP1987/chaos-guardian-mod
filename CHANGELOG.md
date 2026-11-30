@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.5.0 (2026-11-30)
+
+Offers that hold, refusals that explain, heavy work in scripts. **Restart every open Claude Code session after
+updating**: a 0.4 session can still offer a slot while the CPU is over the limit.
+
+- **Fix: a free slot was offered while the CPU limit still blocked.** Sessions got "the heavy slot is free now",
+  retried, and were refused again at 87–89 % CPU. A waiting command is now offered only when what refused it has
+  cleared: a free slot, or CPU (memory) 5 points under its limit. With one free slot, only the oldest waiter in
+  the shared line is offered.
+- **Fix: the note said "another session held it" when CPU or memory was the reason.** It now says why: "it was
+  refused earlier because the computer's CPU was at 88 % (limit 85 %); it is now 76 %".
+- **A CPU refusal names who uses the CPU:** the Claude sessions' share (from each session's job on Windows, ended
+  processes included), the top 3 programs outside them, and what no readable process accounts for (system or
+  elevated processes, short-lived ones, timing). Marked "about" when nested sessions may be counted twice. `/load`
+  shows the same, and the overload toast names the top outside programs.
+- **No fast retries.** Claude is told to wait at least 2 minutes; the same command from the same caller within 2
+  minutes is refused without a new check (no file reads, no CPU reading). An offer, `/pace allow` or a different
+  command still gets the full check.
+- **Heavy work inside scripts** (**Catch heavy work in scripts**, on): `bash push.sh`, `node chain.cjs`,
+  `python task.py`, `pwsh -File x.ps1` and the like are read (never run) for heavy commands; the claim says
+  `<phrase> (script)`. On Windows, a session whose light command keeps 2+ cores busy for a minute takes one slot
+  as "heavy work found by CPU" until the command ends or its CPU drops.
+- **Worker-cap hint:** on 8+ logical processors, a test runner started with no worker cap gets one hint per
+  command (`--maxWorkers=K`, `--workers=K`, `-n K`, K = a quarter of the processors, at least 2).
+- **Fix: a quoted or commented `<<EOF` hid the commands after it.** `echo 'cat <<EOF'` followed by `npx vitest`
+  was read as a here-doc and the heavy command went unpaced. Here-docs are now found only in shell code, and
+  every here-doc on a line (`cat <<A <<B`) is honoured.
+- `/pace` shows each holder session's share of the computer at its last reading.
+- README: version badge fixed; background claims and empty slot files explained.
+
 ## 0.4.0 (2026-11-29)
 
 Work keeps moving, and every session's CPU is counted.

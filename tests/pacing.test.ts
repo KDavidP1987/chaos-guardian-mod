@@ -5,6 +5,8 @@ import {
   DEFAULT_HEAVY, OFFER_MS, RESERVATION_MS, keyCreatedMs, UNKNOWN_CAP_MS, asHeavyFile, finishedTasks, heavyPhrase, holders, holds,
   isStandstill, isTaskOver, newDescendants, overByAgentEnd, overByStopList, parseCpuNowMac, parseCpuNowWindows, parseHeavyList,
   precheck, rankOf, refusalText, trackKeys, updateBackground, waiters, bypass, bypassNote, defaultSlots,
+  lightExpired, lightOverByAgentEnd, lightOverByNotice, lightOverByStopList,
+  clipPhrase, holderLoadText, offerable, offerLabel, PHRASE_MAX, waitedBecause, whyOf, workerHint,
 } from '../hooks/pacing'
 import type { KeyCheck, PaceConfig, SeenFile } from '../hooks/pacing'
 import { keeperMachineCpu, keeperStart, parseKeeper } from '../hooks/core'
@@ -299,6 +301,23 @@ test('background: a shell that exits and leaves a grandchild — the grandchild 
   expect(t3.isAlive).toBe(false)
 })
 
+test('0.5 S1: a chain started minutes after conversion joins while each link is seen once; an unseen intermediate is the stated gap', () => {
+  // Converted at T0 with the push shell (300). 8 min later its hook starts node (310), then Vitest workers (311, 312).
+  let t = trackKeys([`300@${T0}`], [proc(300, 100, T0)])
+  t = trackKeys(t.keys, [proc(300, 100, T0), proc(310, 300, T0 + 8 * MIN)])
+  t = trackKeys(t.keys, [proc(310, 300, T0 + 8 * MIN), proc(311, 310, T0 + 8 * MIN + 5_000), proc(312, 310, T0 + 8 * MIN + 6_000)])
+  expect(t.keys).toContain(`311@${T0 + 8 * MIN + 5_000}`)
+  expect(t.keys).toContain(`312@${T0 + 8 * MIN + 6_000}`)
+  // Every earlier link gone, the workers alone keep it alive.
+  t = trackKeys(t.keys, [proc(311, 310, T0 + 8 * MIN + 5_000)])
+  expect(t.isAlive).toBe(true)
+  // The gap: node (410) started and exited between two ticks, never seen; its workers name a parent never recorded.
+  let g = trackKeys([`300@${T0}`], [proc(300, 100, T0)])
+  g = trackKeys(g.keys, [proc(411, 410, T0 + 8 * MIN), proc(412, 410, T0 + 8 * MIN)])
+  expect(g.keys).toEqual([`300@${T0}`])
+  expect(g.isAlive).toBe(false)
+})
+
 test('keys date themselves: Windows FILETIME, epoch ms, macOS lstart text; anything else is unknown', () => {
   expect(keyCreatedMs(`5@${String((T0 + 11_644_473_600_000) * 10_000)}`)).toBe(T0)
   expect(keyCreatedMs(`5@${T0}`)).toBe(T0)
@@ -451,4 +470,118 @@ test('0.4 texts: the refusal says the longest wait and lists other work; the byp
   expect(refusalText('vitest', 'Busy', 3)).not.toContain('waits at most')
   expect(bypassNote('vitest', 'cap', 95, 12 * MIN)).toContain('waited 12 min')
   expect(bypassNote('vitest', 'headroom', 34.6, 0)).toContain('spare CPU (35%)')
+})
+
+const LIMITS = { pacingCpu: 85, commitLimit: 80 }
+
+test('0.5 offerable (B1): every limit must pass; the one that refused needs 5 points to spare; unknown passes', () => {
+  // A slot waiter: no hysteresis, but the CPU and memory limits still apply (the field bug: offered at 88 %).
+  expect(offerable('slot', 70, 50, LIMITS)).toBe(true)
+  expect(offerable('slot', 88, 50, LIMITS)).toBe(false)
+  expect(offerable('slot', 84, 80, LIMITS)).toBe(false)
+  expect(offerable('queue', 84.9, 79.9, LIMITS)).toBe(true)
+  // A CPU waiter: under 80.
+  expect(offerable('cpu', 82, 50, LIMITS)).toBe(false)
+  expect(offerable('cpu', 80, 50, LIMITS)).toBe(false)
+  expect(offerable('cpu', 79.9, 50, LIMITS)).toBe(true)
+  // A memory waiter: commit under 75, CPU under 85.
+  expect(offerable('mem', 50, 77, LIMITS)).toBe(false)
+  expect(offerable('mem', 50, 74, LIMITS)).toBe(true)
+  expect(offerable('mem', 86, 50, LIMITS)).toBe(false)
+  // Missing readings never hold an offer (admit lets the command run without them too).
+  expect(offerable('cpu', null, null, LIMITS)).toBe(true)
+})
+
+test('0.5 offer texts (B2): the reason the waiter waited, with both figures when known', () => {
+  expect(whyOf({})).toBe('slot')
+  expect(whyOf({ why: 'cpu' })).toBe('cpu')
+  expect(offerLabel('slot')).toBe('heavy slot free')
+  expect(offerLabel('queue')).toBe('heavy slot free')
+  expect(offerLabel('cpu')).toBe('CPU back under the limit')
+  expect(offerLabel('mem')).toBe('memory back under the limit')
+  expect(waitedBecause('slot', undefined, null, 0)).toBe('because the heavy slots were full')
+  expect(waitedBecause('cpu', 88, 76.4, 85)).toBe("because the computer's CPU was at 88% (limit 85%); it is now 76%")
+  expect(waitedBecause('cpu', undefined, null, 85)).toBe("because the computer's CPU was high (limit 85%)")
+  expect(waitedBecause('mem', 83, 72, 80)).toBe("because the computer's memory was 83% committed (limit 80%); it is now 72%")
+  expect(waitedBecause('slot', 88, 70, 85)).not.toContain('another session')
+})
+
+test('0.5 F4 /pace holder load: fresh load shown with its age; stale, missing or null not shown', () => {
+  const T = 1_800_000_000_000
+  expect(holderLoadText({ at: T - 2 * 60_000, cpu: 91.6 }, T)).toBe(' · its session uses 92% of the computer (2 min ago)')
+  expect(holderLoadText({ at: T - 10_000, cpu: 40 }, T)).toBe(' · its session uses 40% of the computer (just now)')
+  expect(holderLoadText({ at: T - 15 * 60_000, cpu: 40 }, T)).toContain('15 min ago')
+  expect(holderLoadText({ at: T - 15 * 60_000 - 1, cpu: 40 }, T)).toBe('')
+  expect(holderLoadText({ at: T, cpu: null }, T)).toBe('')
+  expect(holderLoadText(null, T)).toBe('')
+  expect(holderLoadText(undefined, T)).toBe('')
+})
+
+test('0.5 F4 worker hint: per runner, only without a cap, only on 8+ logical processors', () => {
+  const h = (cmd: string, cores = 24) => workerHint(cmd, 'bash', heavy(cmd)!, cores)
+  expect(h('npx vitest run')).toContain('add `--maxWorkers=6` to vitest')
+  expect(h('npx vitest run', 16)).toContain('--maxWorkers=4')
+  expect(h('npx vitest run', 6)).toBe(null)
+  expect(h('npx vitest run --maxWorkers=4')).toBe(null)
+  expect(h('npx vitest run --maxWorkers 4')).toBe(null)
+  expect(h('npx vitest run --poolOptions.threads.maxThreads=3')).toBe(null)
+  expect(h('npx vitest run --no-file-parallelism')).toBe(null)
+  expect(h('npx jest --runInBand')).toBe(null)
+  expect(h('npx jest -w 4')).toBe(null)
+  expect(h('npx jest -i')).toBe(null)
+  expect(h('npx jest')).toContain('add `--maxWorkers=6` to jest')
+  expect(h('npx playwright test')).toContain('add `--workers=6` to playwright test')
+  expect(h('npx playwright test --workers=2')).toBe(null)
+  expect(h('npx playwright test -j 2')).toBe(null)
+  // pytest is one process without -n; only a wide -n gets a hint.
+  expect(h('python -m pytest -q')).toBe(null)
+  expect(h('pytest -n auto')).toContain('use `-n 6`')
+  expect(h('pytest -n 16')).toContain('use `-n 6`')
+  expect(h('pytest -n 4')).toBe(null)
+  // Package-manager scripts: the cap must be passed after --.
+  expect(h('npm test')).toContain('pass `-- --maxWorkers=6`')
+  expect(h('pnpm test:unit')).toContain('if this script runs Vitest or Jest')
+  expect(h('npm test -- --maxWorkers=3')).toBe(null)
+  expect(h('npm test --maxWorkers=3')).toContain('pass `-- --maxWorkers=6`')
+  // Exact names only (r2 #10).
+  expect(h('npx vitest run --workers-debug')).toContain('--maxWorkers=6')
+  expect(h('npx vitest run --poolOptions.threads.isolate=false')).toContain('--maxWorkers=6')
+  expect(h('npx vitest run --maxWorkersX=2')).toContain('--maxWorkers=6')
+  // Inside a nested shell and after a cd.
+  expect(h('cd app && bash -c "npx vitest run"')).toContain('--maxWorkers=6')
+  // Not a test runner: no hint.
+  expect(workerHint('npx tsc --noEmit', 'bash', 'tsc', 24)).toBe(null)
+})
+
+test('0.5 claims: why, whyPct and late read back; bad values make the file unreadable; phrases clip to 80', () => {
+  const base = { id: 'a-1', inc: 'a', agent: null, phrase: 'vitest', project: 'p', claimAt: T0, kind: 'wait' as const, deadline: T0 + MIN }
+  const ok = asHeavyFile({ v: 1, sessionId: 's', gen: 1, claims: [{ ...base, why: 'cpu', whyPct: 88 }, { ...base, id: 'a-2', kind: 'fg', late: true }] }, T0)
+  expect(ok?.claims.map(c => [c.why, c.whyPct, c.late])).toEqual([['cpu', 88, undefined], [undefined, undefined, true]])
+  // A 0.4 ticket (none of the new fields) still reads.
+  expect(asHeavyFile({ v: 1, sessionId: 's', gen: 1, claims: [base] }, T0)).not.toBe(null)
+  expect(asHeavyFile({ v: 1, sessionId: 's', gen: 1, claims: [{ ...base, why: 'disk' }] }, T0)).toBe(null)
+  expect(asHeavyFile({ v: 1, sessionId: 's', gen: 1, claims: [{ ...base, whyPct: 140 }] }, T0)).toBe(null)
+  expect(asHeavyFile({ v: 1, sessionId: 's', gen: 1, claims: [{ ...base, late: 'yes' }] }, T0)).toBe(null)
+  const long = 'x'.repeat(200)
+  expect(clipPhrase(long).length).toBe(PHRASE_MAX)
+  expect(clipPhrase('vitest')).toBe('vitest')
+  expect(asHeavyFile({ v: 1, sessionId: 's', gen: 1, claims: [{ ...base, phrase: clipPhrase(long) }] }, T0)).not.toBe(null)
+})
+
+test('0.5 F3b light calls: background ones end by notice, Stop list (with margin), agent end, or 4 h', () => {
+  const T = 1_800_000_000_000
+  const light = [
+    { id: 'a', at: T, agent: null },
+    { id: 'b', at: T, agent: null, taskId: 'tb', convertedAt: T },
+    { id: 'c', at: T, agent: 'ag1', taskId: 'tc', convertedAt: T, endsWithAgent: true },
+    { id: 'd', at: T, agent: 'ag2', taskId: 'td', convertedAt: T + 59_000 },
+  ]
+  expect(lightOverByNotice(light, ['tb', 'zz'])).toEqual(['b'])
+  expect(lightOverByNotice(light, [])).toEqual([])
+  // Stop at T+60 s: tb not running → over; tc running; td moved within the 2-s margin → kept.
+  expect(lightOverByStopList(light, [{ id: 'tc', type: 'shell', status: 'running' }], T + 60_000)).toEqual(['b'])
+  expect(lightOverByStopList(light, undefined, T + 60_000)).toEqual([])
+  expect(lightOverByAgentEnd(light, new Set(['ag1', 'ag2']))).toEqual(['c'])
+  expect(lightExpired(light, T + 4 * 3600_000)).toEqual([])
+  expect(lightExpired(light, T + 4 * 3600_000 + 1)).toEqual(['b', 'c'])
 })

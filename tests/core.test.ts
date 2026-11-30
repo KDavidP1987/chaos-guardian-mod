@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import {
-  addToAverage, asSlot, asSnapshot, averageCpu, bandText, decideLease, fileTimeToMs, findIdle, findOrphans, findRoot,
+  addToAverage, asSlot, breakdownText, cpuBreakdown, keeperIntervals, lateDecision, lateWindow, asSnapshot, averageCpu, bandText, decideLease, fileTimeToMs, findIdle, findOrphans, findRoot,
   isRateGap, keeperAt, keeperCpu, keyOf, loadOf, nextSnapshot, outsideSessions, parseCpuTime, parseKeeper, parseMac,
   parseProtected, parseWindows, sessionTree, shortId, sustained, treeOf, windowsCpu, withoutNested,
 } from '../hooks/core'
@@ -495,4 +495,132 @@ test('band text', () => {
   const exact = bandText({ load: { ...load, source: 'job' }, average: null, machine: null, showIo: false, isRootKnown: true })
   expect(exact).toBe('⚙ this session: CPU 3.2% · mem 1.4 GB 2.2%')
   expect(keyOf({ pid: 1, created: 'x' })).toBe('1@x')
+})
+
+// ── 0.5 F1: who uses the CPU ────────────────────────────────────────────────────────────────────────────────────
+
+const bp = (pid: number, name: string, cpuPct: number | null): Proc => ({
+  pid, ppid: 1, name, created: `c${pid}`, createdMs: T0, cpuSec: 0, cpuPct, mem: 0, ioRead: null, ioWrite: null, ioRate: null, idleSince: null,
+})
+const bsnap = (cpu: number | null, procs: Proc[], at = T0): Snapshot => ({
+  v: 1, at, os: 'windows', holder: 'h', intervalMs: 30_000, cores: 24, memTotal: 1, memUsed: 0, cpu, cpuIdleRaw: null, cpuStampRaw: null,
+  procs, history: [], flags: {}, orphans: {}, alert: null, cost: { wallMs: 0 },
+})
+const brec = (id: string, root: number, tree: number[], cpu: number | null, source: 'job' | 'tree' = 'job', loadAt = T0): Slot =>
+  slot({ sessionId: id, rootPid: root, rootCreated: `c${root}`, heartbeatAt: T0, tree: tree.map(p => `${p}@c${p}`),
+    load: cpu === null ? null : { at: loadAt, cpu, mem: 0, memPct: 0, ioRate: null, count: tree.length, source } })
+
+test('0.5 F1 breakdown: job figures above readable processes (11-30 case), outside top 3, unattributed', () => {
+  // Session A's job says 30.8 % while its readable processes sum to 8 %: exited Vitest workers count.
+  const s = bsnap(90, [bp(100, 'claude.exe', 3), bp(101, 'node.exe', 5), bp(4, 'System', 3), bp(7, 'OneDrive.Sync.Service', 4),
+    bp(8, 'svchost', 4), bp(9, 'MsMpEng', 0.5), bp(10, 'idle?', null)])
+  const b = cpuBreakdown(s, [brec('a', 100, [100, 101], 30.8)], T0 + 3 * MIN)!
+  near(b.claude, 30.8)
+  expect(b.approx).toBe(false)
+  expect(b.outside.map(o => o.name)).toEqual(['OneDrive.Sync.Service', 'svchost', 'System'])
+  near(b.outsideAll, 11.5)
+  near(b.unattributed, 90 - 30.8 - 11.5)
+  const t = breakdownText(b, T0 + 3 * MIN)
+  expect(t).toContain('As of 3 min ago: Claude sessions 31%; outside Claude: OneDrive.Sync.Service 4.0%, svchost 4.0%, System 3.0%; 48% not attributed to a readable process (system or elevated processes')
+  expect(t).toContain('Most of the load is outside')
+  expect(t).not.toContain('about')
+})
+
+test('0.5 F1 breakdown: nested and overlapping records are approximate; a record without a matched load adds its exclusive processes', () => {
+  const procs = [bp(100, 'claude.exe', 10), bp(200, 'claude.exe', 20), bp(201, 'node.exe', 5), bp(300, 'claude.exe', 6), bp(301, 'node.exe', 4)]
+  // Job parent (includes child 200 in its tree) + job child: overlap → approximate, even under the total.
+  let b = cpuBreakdown(bsnap(95, procs), [brec('p', 100, [100, 200, 201], 35), brec('c', 200, [200, 201], 25)], T0)!
+  expect(b.approx).toBe(true)
+  expect(b.unattributed).toBe(null)
+  expect(breakdownText(b, T0)).toContain('Claude sessions about 60%')
+  // Job parent + tree-source child: also approximate.
+  b = cpuBreakdown(bsnap(95, procs), [brec('p', 100, [100, 200, 201], 35), brec('c', 200, [200, 201], 25, 'tree')], T0)!
+  expect(b.approx).toBe(true)
+  // Two overlapping tree-source records (a shared helper process).
+  b = cpuBreakdown(bsnap(95, procs), [brec('a', 100, [100, 201], 15, 'tree'), brec('b', 300, [300, 301, 201], 15, 'tree')], T0)!
+  expect(b.approx).toBe(true)
+  // A child published after the parent's bounded wait: parts exceed the total → capped at it.
+  b = cpuBreakdown(bsnap(50, procs), [brec('p', 100, [100, 200, 201], 35), brec('c', 200, [200, 201], 25)], T0)!
+  expect(b.approx).toBe(true)
+  expect(b.claude).toBe(50)
+  // Disjoint records: exact. A record with no matched load (stale load) adds only processes in no matched tree.
+  b = cpuBreakdown(bsnap(95, procs), [brec('a', 100, [100], 12), brec('b', 300, [300, 301, 100], 99, 'job', T0 - IV)], T0)!
+  expect(b.approx).toBe(false)
+  near(b.claude, 12 + 6 + 4)
+  // Outside is everything in no record's tree.
+  expect(b.outside.map(o => o.name)).toEqual(['claude.exe', 'node.exe'])
+})
+
+test('0.5 F1 breakdown: stale records and old snapshots; parts over the total; small unattributed hidden', () => {
+  const procs = [bp(100, 'claude.exe', 10), bp(7, 'Teams', 2)]
+  // A record whose heartbeat stopped is not a session: its processes count as outside.
+  const stale = brec('a', 100, [100], 10)
+  stale.heartbeatAt = T0 - 10 * MIN
+  let b = cpuBreakdown(bsnap(20, procs), [stale], T0)!
+  expect(b.claude).toBe(0)
+  expect(b.outside.map(o => o.name)).toEqual(['claude.exe', 'Teams'])
+  // No CPU figure, or a snapshot older than 15 min: no breakdown.
+  expect(cpuBreakdown(bsnap(null, procs), [], T0)).toBe(null)
+  expect(cpuBreakdown(bsnap(50, procs, T0 - 16 * MIN), [], T0)).toBe(null)
+  expect(cpuBreakdown(bsnap(50, procs, T0 - 15 * MIN), [], T0)).not.toBe(null)
+  // Disjoint, but job figure + outside exceed the total by more than 2 points: approximate.
+  b = cpuBreakdown(bsnap(10, procs), [brec('a', 100, [100], 11)], T0)!
+  expect(b.approx).toBe(true)
+  near(b.claude, 10)
+  // Within 2 points: exact; unattributed 0 and not shown.
+  b = cpuBreakdown(bsnap(12, procs), [brec('a', 100, [100], 11)], T0)!
+  expect(b.approx).toBe(false)
+  expect(b.unattributed).toBe(0)
+  const t = breakdownText(b, T0)
+  expect(t).toBe('As of less than a minute ago: Claude sessions 11%; outside Claude: Teams 2.0%.')
+})
+
+// ── 0.5 F3b: heavy work found by CPU ────────────────────────────────────────────────────────────────────────────
+
+/** Keeper readings every `stepMs` from T0, each interval at the given share of a 24-core machine. */
+const keeperRun = (shares: number[], stepMs = 15_000, cores = 24) => {
+  let cpu = 0n
+  const out = [{ t: ft(T0), cpu: '0', active: 1, members: 1, ws: 0, assigned: 1, failed: 0, pids: [1], unread: [] }]
+  shares.forEach((pct, i) => {
+    cpu += BigInt(Math.round((pct / 100) * cores * stepMs * 10_000))
+    out.push({ t: ft(T0 + (i + 1) * stepMs), cpu: String(cpu), active: 1, members: 1, ws: 0, assigned: 1, failed: 0, pids: [1], unread: [] })
+  })
+  return out
+}
+
+test('0.5 F3b keeper intervals and window: gaps over 45 s skipped; too little data means no decision', () => {
+  const iv = keeperIntervals(keeperRun([10, 20, 30]), 24)
+  expect(iv.length).toBe(3)
+  near(iv[1]!.pct, 20)
+  // A 60-s gap between readings is not an interval.
+  const gap = keeperRun([10, 10], 60_000)
+  expect(keeperIntervals(gap, 24).length).toBe(0)
+  const at = T0 + 45_000
+  expect(lateWindow(iv, at, 60_000, 3, 45_000)!.length).toBe(3)
+  expect(lateWindow(iv, at, 60_000, 4, 45_000)).toBe(null)
+  expect(lateWindow(iv.slice(1), at, 60_000, 2, 45_000)).toBe(null)
+})
+
+test('0.5 F3b late decision: start on 2 cores for 60 s with a light call; end on no light call, a heavy claim, or 120 s under 1 core', () => {
+  const base = { hasLate: false, hasHeavy: false, lightCount: 1, cores: 24, cooldownUntil: 0 }
+  const busy = keeperIntervals(keeperRun([9, 10, 12, 15]), 24)
+  const at = T0 + 60_000
+  expect(lateDecision({ ...base, intervals: busy, at })).toBe('start')
+  // One interval under 2 cores' worth (8.33 %): no start.
+  expect(lateDecision({ ...base, intervals: keeperIntervals(keeperRun([9, 8, 12, 15]), 24), at })).toBe(null)
+  expect(lateDecision({ ...base, lightCount: 0, intervals: busy, at })).toBe(null)
+  expect(lateDecision({ ...base, hasHeavy: true, intervals: busy, at })).toBe(null)
+  expect(lateDecision({ ...base, cooldownUntil: at + 1, intervals: busy, at })).toBe(null)
+  expect(lateDecision({ ...base, intervals: busy.slice(0, 2), at })).toBe(null)
+  // Ends.
+  const late = { ...base, hasLate: true }
+  expect(lateDecision({ ...late, lightCount: 0, intervals: busy, at })).toBe('end-light')
+  expect(lateDecision({ ...late, hasHeavy: true, intervals: busy, at })).toBe('end-heavy')
+  const quiet = keeperIntervals(keeperRun([3, 2, 1, 1, 2, 3, 1, 2]), 24)
+  expect(lateDecision({ ...late, intervals: quiet, at: T0 + 120_000 })).toBe('end-low')
+  // 1 core's worth is 4.17 %: one interval at 5 % keeps it.
+  const mixed = keeperIntervals(keeperRun([3, 2, 5, 1, 2, 3, 1, 2]), 24)
+  expect(lateDecision({ ...late, intervals: mixed, at: T0 + 120_000 })).toBe(null)
+  // Too little data: keeps it.
+  expect(lateDecision({ ...late, intervals: quiet.slice(0, 4), at: T0 + 120_000 })).toBe(null)
 })

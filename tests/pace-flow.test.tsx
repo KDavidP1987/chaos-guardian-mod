@@ -29,6 +29,7 @@ function engine(on: any, files: Map<string, string>, runs: string[], cpuNow: () 
     }
   })
   on('fs.read', (_: unknown, e: { path: string }) => {
+    READS.push(key(e.path))
     const text = files.get(key(e.path))
     if (text === undefined) throw new Error('ENOENT')
     return { value: text }
@@ -61,6 +62,8 @@ function engine(on: any, files: Map<string, string>, runs: string[], cpuNow: () 
   on('session.end', () => ({ sessionId: 'me-session' }))
 }
 
+/** Every path read through fs.read (0.5 F2: a quiet retry reads nothing); cleared by each test that reads it. */
+const READS: string[] = []
 /** Prompts that reached the engine (the 0.3 wake-up submits one); cleared by each test that reads it. */
 const SUBMITTED: string[] = []
 /** Set by a test to make the engine reject the wake-up prompt. */
@@ -212,7 +215,7 @@ test('sub-agents: two heavy commands of one session do not run together; the sec
   // The slot is free now: the waiting sub-agent is told (a row for the model, never a new turn).
   await clock.advance(35_000)
   const rows = JSON.stringify(session.appended())
-  expect(rows).toContain('the heavy slot is free now')
+  expect(rows).toContain('may run vitest now')
 })
 
 test('background run: the claim stays after the call returns and ends with the task notification', ONE_SLOT, async ($, on) => {
@@ -527,12 +530,12 @@ test('wake-up: an idle session refused earlier gets a turn of its own when the s
   files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify(otherSlot(T0 + MIN)))
   files.set(`${BASE}/heavy/slot-01.json`, JSON.stringify(heavyOf('other', [])))
   await step(clock, 35_000)
-  expect(SUBMITTED.filter(t => t.includes('the heavy slot is free now')).length).toBe(1)
+  expect(SUBMITTED.filter(t => t.includes('may run vitest now')).length).toBe(1)
   await step(clock, 35_000)
   // Submitted once only; the ticket records it.
-  expect(SUBMITTED.filter(t => t.includes('the heavy slot is free now')).length).toBe(1)
+  expect(SUBMITTED.filter(t => t.includes('may run vitest now')).length).toBe(1)
   expect(mine(files)!.claims.map(c => [c.kind, c.offer])).toEqual([['wait', 'sent']])
-  expect(JSON.stringify(session.appended())).not.toContain('the heavy slot is free now')
+  expect(JSON.stringify(session.appended())).not.toContain('may run vitest now')
 })
 
 test('wake-up off for a busy session: the slot is offered with a note at its next request, no new turn', ONE_SLOT, async ($, on) => {
@@ -552,16 +555,16 @@ test('wake-up off for a busy session: the slot is offered with a note at its nex
   files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify(otherSlot(T0 + MIN)))
   files.set(`${BASE}/heavy/slot-01.json`, JSON.stringify(heavyOf('other', [])))
   await step(clock, 35_000)
-  expect(SUBMITTED.filter(t => t.includes('the heavy slot is free now'))).toEqual([])
-  expect(JSON.stringify(session.appended())).toContain('the heavy slot is free now')
+  expect(SUBMITTED.filter(t => t.includes('may run vitest now'))).toEqual([])
+  expect(JSON.stringify(session.appended())).toContain('may run vitest now')
   expect(mine(files)!.claims.map(c => c.offer)).toEqual(['quiet'])
   // The turn ends without another request, so the note would wait unread: the session is woken once instead.
   await $.turn.complete({ reason: 'answer', turnId: 't1', answer: 'waiting', durationMs: 1000, isAborted: false } as any)
   await step(clock, 2_000)
-  expect(SUBMITTED.filter(t => t.includes('the heavy slot is free now')).length).toBe(1)
+  expect(SUBMITTED.filter(t => t.includes('may run vitest now')).length).toBe(1)
   await $.turn.complete({ reason: 'answer', turnId: 't2', answer: 'ok', durationMs: 1000, isAborted: false } as any)
   await step(clock, 2_000)
-  expect(SUBMITTED.filter(t => t.includes('the heavy slot is free now')).length).toBe(1)
+  expect(SUBMITTED.filter(t => t.includes('may run vitest now')).length).toBe(1)
 })
 
 test('/pace release from another session: the owner is asked through its request file and honours it', ONE_SLOT, async ($, on) => {
@@ -634,7 +637,7 @@ test('a rejected wake-up is not recorded as sent: the offer turns quiet and the 
     files.set(`${BASE}/heavy/slot-01.json`, JSON.stringify(heavyOf('other', [])))
     await step(clock, 35_000)
     expect(mine(files)!.claims.map(c => c.offer)).toEqual(['quiet'])
-    expect(JSON.stringify(session.appended())).toContain('the heavy slot is free now')
+    expect(JSON.stringify(session.appended())).toContain('may run vitest now')
   } finally {
     SUBMIT.fails = false
   }
@@ -653,7 +656,7 @@ test('after a reload: an offer left `sending` is never submitted again; the note
   await start($, clock)
   await step(clock, 31_000)
   expect(SUBMITTED.filter(t => t.includes('chaos-guardian pacing'))).toEqual([])
-  expect(JSON.stringify(session.appended())).toContain('the heavy slot is free now')
+  expect(JSON.stringify(session.appended())).toContain('may run vitest now')
   // Adopted and published at a new slot; the old copy at 00 is emptied, so every copy is read.
   const offers = () => [...files].filter(([k]) => k.startsWith(`${BASE}/heavy/slot-`)).flatMap(([, v]) => (JSON.parse(v) as HeavyFile).claims.map(c => c.offer))
   expect(offers()).toEqual(['sent'])
@@ -1001,6 +1004,334 @@ test('0.4 wait cap and memory (Codex r1): free slot, CPU 70%, commit 85% — ref
   } finally {
     MEM.now = ''
   }
+})
+
+/** What sampler/cpu-now-windows.ps1 prints for a given CPU share (busy = 1 − Δidle / Δstamp). */
+const cpuAt = (pct: number) => JSON.stringify({ v: 1, idle0: '1000', stamp0: '2000', idle1: String(1000 + Math.round((100 - pct) * 10)), stamp1: '3000' })
+
+test('0.5 B1 field replay: refused at CPU 95%, not offered at 86% or 82%, offered at 79% with both figures', ONE_SLOT, async ($, on) => {
+  SUBMITTED.length = 0
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  const cpu = { pct: 95 }
+  engine(on, files, runs, () => cpuAt(cpu.pct))
+  bash(on, ran)
+  await start($, clock)
+  await $.turn.start({ text: 'push it', turnId: 't1' })
+  const r = await settle(clock, call($, { tool: 'Bash', command: 'git push origin main' }))
+  expect(String((r as { deny?: string }).deny)).toContain('CPU is at 95%')
+  expect(mine(files)!.claims.map(c => [c.kind, c.why, c.whyPct])).toEqual([['wait', 'cpu', 95]])
+  await $.turn.complete({ reason: 'answer', turnId: 't1', answer: 'waiting', durationMs: 1000, isAborted: false } as any)
+  // The slot is free the whole time; 0.4 offered it here. Over the limit, and inside the 5-point margin: no offer.
+  cpu.pct = 86
+  await step(clock, 35_000)
+  cpu.pct = 82
+  await step(clock, 35_000)
+  expect(SUBMITTED).toEqual([])
+  expect(mine(files)!.claims.map(c => c.offer)).toEqual([undefined])
+  cpu.pct = 79
+  await step(clock, 35_000)
+  const woke = SUBMITTED.filter(t => t.includes('may run git push now'))
+  expect(woke.length).toBe(1)
+  expect(woke[0]).toContain("CPU was at 95% (limit 85%); it is now 79%")
+  expect(woke[0]).not.toContain('another session')
+})
+
+test('0.5 B1: a slot waiter is not offered while the CPU is over the limit, and is once it is under', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  const session = mock.session(on)
+  const cpu = { pct: 40 }
+  engine(on, files, runs, () => cpuAt(cpu.pct))
+  bash(on, ran)
+  files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify(otherSlot(T0)))
+  files.set(`${BASE}/heavy/slot-01.json`, JSON.stringify(heavyOf('other', [otherClaim()])))
+  await start($, clock)
+  await $.turn.start({ text: 'run the tests', turnId: 't1' })
+  await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(mine(files)!.claims.map(c => c.why)).toEqual(['slot'])
+  // The other session ends its run, but the computer is busy.
+  files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify(otherSlot(T0 + MIN)))
+  files.set(`${BASE}/heavy/slot-01.json`, JSON.stringify(heavyOf('other', [])))
+  cpu.pct = 90
+  await step(clock, 35_000)
+  expect(JSON.stringify(session.appended())).not.toContain('may run vitest now')
+  // Under the limit (no margin for a slot waiter): offered, worded as a free slot.
+  cpu.pct = 84
+  await step(clock, 35_000)
+  const text = JSON.stringify(session.appended())
+  expect(text).toContain('may run vitest now')
+  expect(text).toContain('because the heavy slots were full')
+})
+
+test('0.5 B1 (r1 #2): a ticket refused again after an offer is offered again when the slot frees', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  const session = mock.session(on)
+  engine(on, files, runs)
+  bash(on, ran)
+  const held = (now: number, claims: Claim[]) => {
+    files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify(otherSlot(now)))
+    files.set(`${BASE}/heavy/slot-01.json`, JSON.stringify(heavyOf('other', claims)))
+  }
+  held(T0, [otherClaim()])
+  await start($, clock)
+  await $.turn.start({ text: 'run the tests', turnId: 't1' })
+  await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  held(T0 + MIN, [])
+  await step(clock, 35_000)
+  const notes = () => (JSON.stringify(session.appended()).match(/may run vitest now/g) ?? []).length
+  expect(notes()).toBe(1)
+  expect(mine(files)!.claims.map(c => c.offer)).toEqual(['quiet'])
+  // Another session takes the slot before this one runs; the retry is refused and the offer is cleared.
+  held(T0 + 2 * MIN, [otherClaim({ id: 'x-2', claimAt: T0 + MIN, deadline: T0 + 30 * MIN })])
+  await step(clock, 1_000)
+  const r = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(String((r as { deny?: string }).deny)).toContain('vitest')
+  expect(mine(files)!.claims.map(c => [c.kind, c.offer, c.offerAt])).toEqual([['wait', undefined, undefined]])
+  // The slot frees again within the old offer's 3 minutes: offered again, not left reserved to lapse.
+  held(T0 + 2 * MIN, [])
+  await step(clock, 35_000)
+  expect(notes()).toBe(2)
+})
+
+test('0.5 B1 (r1 #3): with one free slot, only the oldest waiter in the shared line is offered', ONE_SLOT, async ($, on) => {
+  SUBMITTED.length = 0
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  const session = mock.session(on)
+  engine(on, files, runs)
+  bash(on, ran)
+  // Another session waits since 5 minutes ago; the slot is free.
+  const theirs = otherClaim({ kind: 'wait', since: T0 - 5 * MIN, claimAt: T0 - 5 * MIN, deadline: T0 + 10 * MIN, notifiedAt: null })
+  const keep = (now: number) => {
+    files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify({ ...otherSlot(now), busy: true, busyAt: now }))
+    files.set(`${BASE}/heavy/slot-01.json`, JSON.stringify(heavyOf('other', [theirs])))
+  }
+  keep(T0)
+  await start($, clock)
+  await $.turn.start({ text: 'run the tests', turnId: 't1' })
+  const r = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(String((r as { deny?: string }).deny)).toContain('earlier request is waiting')
+  keep(T0 + 30_000)
+  await step(clock, 35_000)
+  // Ticket 1 is theirs: this session (ticket 2) is not offered the one slot.
+  expect(JSON.stringify(session.appended())).not.toContain('may run vitest now')
+  expect(SUBMITTED).toEqual([])
+})
+
+test('0.5 F2: a repeat within 2 min is refused without a new check; at 2 min 1 s, for another phrase, or after /pace allow it is checked', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  const reads = READS
+  engine(on, files, runs, CPU_95)
+  bash(on, ran)
+  await start($, clock)
+  const r1 = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(String((r1 as { deny?: string }).deny)).toContain('at least 2 minutes')
+  // 40 s later, the same command: refused with no CPU reading and no file read.
+  await step(clock, 40_000)
+  const cpuRuns = runs.filter(s => s === 'cpu-now-windows.ps1').length
+  reads.length = 0
+  const r2 = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(String((r2 as { deny?: string }).deny)).toContain('no new check is made within 2 minutes')
+  expect(runs.filter(s => s === 'cpu-now-windows.ps1').length).toBe(cpuRuns)
+  expect(reads.filter(p => p.includes('/heavy/') || p.includes('/sessions/'))).toEqual([])
+  // A different heavy command from the same caller gets the full check (and its own CPU refusal).
+  const r3 = await settle(clock, call($, { tool: 'Bash', command: 'npx tsc --noEmit' }))
+  expect(String((r3 as { deny?: string }).deny)).toContain('CPU is at 95%')
+  // tsc's refusal replaced the caller's ticket: vitest again, still inside its 2 minutes, gets a full check (code r1 #1).
+  const r3b = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(String((r3b as { deny?: string }).deny)).not.toContain('no new check')
+  expect(String((r3b as { deny?: string }).deny)).toContain('CPU is at 95%')
+  // 60 s later the ticket is vitest's again: the shortcut applies.
+  await step(clock, 60_000)
+  const r3c = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(String((r3c as { deny?: string }).deny)).toContain('no new check')
+  // 2 min 1 s after vitest's full refusal: checked again (the shortcut never extends its own window).
+  await step(clock, 61_000)
+  const r4 = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(String((r4 as { deny?: string }).deny)).not.toContain('no new check')
+  // /pace allow always gets through, even inside the window.
+  await $.command.run({ command: 'pace', args: 'allow' } as any)
+  await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(ran).toEqual(['npx vitest run'])
+})
+
+test('0.5 F1: a CPU refusal names who uses the CPU (Claude sessions, outside programs, unattributed)', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs, CPU_95)
+  bash(on, ran)
+  const proc = (pid: number, name: string, cpuPct: number) => ({
+    pid, ppid: 1, name, created: `c${pid}`, createdMs: T0, cpuSec: 0, cpuPct, mem: 0, ioRead: null, ioWrite: null, ioRate: null, idleSince: null,
+  })
+  files.set(`${BASE}/snapshot.json`, JSON.stringify({
+    v: 1, at: T0, os: 'windows', holder: 'other', intervalMs: 30_000, cores: 24, memTotal: 1, memUsed: 0, cpu: 95, cpuIdleRaw: null, cpuStampRaw: null,
+    procs: [proc(4000, 'claude.exe', 5), proc(7, 'OneDrive.Sync.Service', 30), proc(8, 'svchost', 10)],
+    history: [], flags: {}, orphans: {}, alert: null, cost: { wallMs: 0 },
+  }))
+  files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify({
+    ...otherSlot(T0), tree: ['4000@c4000'], load: { at: T0, cpu: 20, mem: 0, memPct: 0, ioRate: null, count: 1, source: 'job' },
+  }))
+  await start($, clock)
+  const r = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  const deny = String((r as { deny?: string }).deny)
+  expect(deny).toContain('CPU is at 95%')
+  expect(deny).toContain('Claude sessions 20%; outside Claude: OneDrive.Sync.Service 30%, svchost 10%; 35% not attributed to a readable process')
+  expect(deny).toContain('Most of the load is outside')
+  expect(ran).toEqual([])
+})
+
+test('0.5 F4: an admitted vitest with no worker cap on 24 processors gets one hint; a capped run and a repeat get none', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  const session = mock.session(on)
+  engine(on, files, runs, () => cpuAt(30))
+  bash(on, ran)
+  files.set(`${BASE}/snapshot.json`, JSON.stringify({
+    v: 1, at: T0, os: 'windows', holder: 'other', intervalMs: 30_000, cores: 24, memTotal: 1, memUsed: 0, cpu: 30, cpuIdleRaw: null, cpuStampRaw: null,
+    procs: [], history: [], flags: {}, orphans: {}, alert: null, cost: { wallMs: 0 },
+  }))
+  await start($, clock)
+  await step(clock, 35_000)
+  await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run --maxWorkers=4' }))
+  expect(JSON.stringify(session.appended())).not.toContain('logical processors')
+  await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run src' }))
+  expect(ran).toEqual(['npx vitest run --maxWorkers=4', 'npx vitest run', 'npx vitest run src'])
+  const hints = JSON.stringify(session.appended()).split('add `--maxWorkers=6` to vitest').length - 1
+  expect(hints).toBe(1)
+})
+
+test('0.5 F4: /pace shows a holder session\'s last load', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs)
+  files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify({
+    ...otherSlot(T0), load: { at: T0 - 2 * MIN, cpu: 92, mem: 0, memPct: 0, ioRate: null, count: 3, source: 'job' },
+  }))
+  files.set(`${BASE}/heavy/slot-01.json`, JSON.stringify(heavyOf('other', [otherClaim()])))
+  await start($, clock)
+  const r = await $.command.run({ command: 'pace', args: '' } as any)
+  expect(JSON.stringify(r)).toContain('git push) for 4 min · its session uses 92% of the computer (2 min ago)')
+})
+
+test('0.5 F3a: a script that runs git push is heavy (phrase "git push (script)"); the file is read once while unchanged; a light script runs', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs)
+  bash(on, ran)
+  let mtime = T0
+  on('session.cwd', () => ({ value: '/work/my-project' }))
+  on('fs.stat', (_: unknown, e: { path: string }) => {
+    const text = files.get(e.path.replace(/\\/g, '/').replace(/^[A-Za-z]:/, ''))
+    if (text === undefined) throw new Error('stat failed: ENOENT')
+    return { value: { kind: 'file', size: text.length, mtimeMs: mtime, isLink: false } }
+  })
+  files.set('/work/my-project/push7.sh', '#!/bin/bash\nset -e\ngit add -A\ngit commit -m wip\ngit push origin HEAD\n')
+  files.set('/work/my-project/tools/note.sh', '#!/bin/bash\necho "remember: git push later"\n')
+  files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify(otherSlot(T0)))
+  files.set(`${BASE}/heavy/slot-01.json`, JSON.stringify(heavyOf('other', [otherClaim({ phrase: 'vitest' })])))
+  await start($, clock)
+  READS.length = 0
+  const r1 = await settle(clock, call($, { tool: 'Bash', command: 'bash -e push7.sh' }))
+  expect(String((r1 as { deny?: string }).deny)).toContain('git push (script)')
+  expect(mine(files)!.claims.map(c => c.phrase)).toEqual(['git push (script)'])
+  // The script's name stays local: only the phrase is written to the shared folder.
+  expect([...files].filter(([k]) => k.startsWith(`${BASE}/heavy/`)).some(([, v]) => v.includes('push7'))).toBe(false)
+  await step(clock, 3 * MIN)
+  const r2 = await settle(clock, call($, { tool: 'Bash', command: 'bash -e push7.sh' }))
+  expect(String((r2 as { deny?: string }).deny)).toContain('git push (script)')
+  expect(READS.filter(p => p.endsWith('push7.sh')).length).toBe(1)
+  // Changed on disk: read again.
+  mtime = T0 + 1
+  await step(clock, 3 * MIN)
+  await settle(clock, call($, { tool: 'Bash', command: 'bash -e push7.sh' }))
+  expect(READS.filter(p => p.endsWith('push7.sh')).length).toBe(2)
+  // A script that only mentions git push, after a cd joined by &&: light, runs.
+  await settle(clock, call($, { tool: 'Bash', command: 'cd tools && bash note.sh' }))
+  expect(ran).toEqual(['cd tools && bash note.sh'])
+  expect(READS.some(p => p.endsWith('/work/my-project/tools/note.sh'))).toBe(true)
+})
+
+test('0.5 F3a: with "Catch heavy work in scripts" off, the script is not read and runs', { options: { heavySlots: 1, headroomCpu: 0, catchScripts: false } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs)
+  bash(on, ran)
+  on('session.cwd', () => ({ value: '/work/my-project' }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 10, mtimeMs: T0, isLink: false } }))
+  files.set('/work/my-project/push7.sh', 'git push origin HEAD\n')
+  files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify(otherSlot(T0)))
+  files.set(`${BASE}/heavy/slot-01.json`, JSON.stringify(heavyOf('other', [otherClaim({ phrase: 'vitest' })])))
+  await start($, clock)
+  READS.length = 0
+  await settle(clock, call($, { tool: 'Bash', command: 'bash push7.sh' }))
+  expect(ran).toEqual(['bash push7.sh'])
+  expect(READS.some(p => p.endsWith('push7.sh'))).toBe(false)
+})
+
+test('0.5 B2 (code r1 #2): waiters refused for different reasons are each told their own', { options: { heavySlots: 2, headroomCpu: 0 } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  const session = mock.session(on)
+  MEM.now = memAt(50)
+  engine(on, files, runs, () => cpuAt(30))
+  const wait = (id: string, agent: string, phrase: string, why: 'cpu' | 'mem', whyPct: number): Claim => ({
+    id, inc: 'old', agent, phrase, project: 'my-project', claimAt: T0 - MIN, kind: 'wait', deadline: T0 + 10 * MIN, since: T0 - MIN, notifiedAt: null, why, whyPct,
+  })
+  files.set(`${BASE}/heavy/slot-00.json`, JSON.stringify(heavyOf('me-session', [wait('old-1', 'ag1', 'vitest', 'cpu', 95), wait('old-2', 'ag2', 'git push', 'mem', 88)])))
+  await start($, clock)
+  await step(clock, 35_000)
+  const text = JSON.stringify(session.appended())
+  MEM.now = ''
+  expect(text).toContain('vitest because the computer')
+  expect(text).toContain("CPU was at 95%")
+  expect(text).toContain('git push because the computer')
+  expect(text).toContain('memory was 88% committed')
+})
+
+test('0.5 F2: after an offer, a retry inside the 2-minute window gets the full check and runs', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  mock.session(on)
+  engine(on, files, runs)
+  bash(on, ran)
+  files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify(otherSlot(T0)))
+  files.set(`${BASE}/heavy/slot-01.json`, JSON.stringify(heavyOf('other', [otherClaim()])))
+  await start($, clock)
+  await $.turn.start({ text: 'run the tests', turnId: 't1' })
+  await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify(otherSlot(T0 + 30_000)))
+  files.set(`${BASE}/heavy/slot-01.json`, JSON.stringify(heavyOf('other', [])))
+  await step(clock, 35_000)
+  expect(mine(files)!.claims.map(c => c.offer)).toEqual(['quiet'])
+  // Under 2 minutes since the refusal, but offered: it runs.
+  await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(ran).toEqual(['npx vitest run'])
 })
 
 test('0.4 wait cap and memory: at the warning line (90%) even a 10-minute waiter is held', { options: { heavySlots: 1 } }, async ($, on) => {

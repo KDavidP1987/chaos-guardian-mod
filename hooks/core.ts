@@ -329,6 +329,145 @@ export function outsideSessions(machineCpu: number | null, loads: (Load | null)[
   return clamp(machineCpu - known.reduce((s, l) => s + (l.cpu ?? 0), 0))
 }
 
+// ── heavy work found by CPU (0.5, F3b) ──────────────────────────────────────────────────────────────────────────
+
+/** One keeper interval: the session's CPU share between two consecutive readings, and when it ended. */
+export type CpuInterval = { at: number; ms: number; pct: number }
+
+/** Intervals between consecutive keeper readings at most `maxGapMs` apart (both valid, time moving forward). */
+export function keeperIntervals(history: readonly KeeperReading[], cores: number, maxGapMs = 45_000): CpuInterval[] {
+  const out: CpuInterval[] = []
+  for (let i = 1; i < history.length; i++) {
+    const a = history[i - 1]!
+    const b = history[i]!
+    const ms = fileTimeToMs(b.t) - fileTimeToMs(a.t)
+    if (!(ms > 0) || ms > maxGapMs) continue
+    const pct = keeperCpu(a, b, cores)
+    if (pct !== null) out.push({ at: fileTimeToMs(b.t), ms, pct })
+  }
+  return out
+}
+
+/**
+ * The intervals ending within the last `spanMs` when there are at least `minIntervals` of them covering at least
+ * `minCoverMs` together; null otherwise (not enough data: nothing changes).
+ */
+export function lateWindow(intervals: readonly CpuInterval[], at: number, spanMs: number, minIntervals: number, minCoverMs: number): CpuInterval[] | null {
+  const recent = intervals.filter(v => v.at <= at && v.at > at - spanMs)
+  return recent.length >= minIntervals && recent.reduce((s, v) => s + v.ms, 0) >= minCoverMs ? recent : null
+}
+
+/** After a late claim ends on low CPU, no new one starts for this long. */
+export const LATE_COOLDOWN_MS = 5 * 60_000
+
+/**
+ * 0.5 (F3b): whether the session's one late claim starts, ends, or nothing changes. Start: no fg/bg claim at all,
+ * a light call running, and the last 60 s (≥ 3 intervals, ≥ 45 s) all at or over 2 cores' worth. End: no light
+ * call, a heavy claim of its own, or the last 120 s (≥ 6 intervals, ≥ 90 s) all under 1 core's worth.
+ */
+export function lateDecision(s: {
+  hasLate: boolean; hasHeavy: boolean; lightCount: number; intervals: readonly CpuInterval[]; cores: number; at: number; cooldownUntil: number
+}): 'start' | 'end-light' | 'end-heavy' | 'end-low' | null {
+  if (!(s.cores > 0)) return s.hasLate ? 'end-light' : null
+  if (s.hasLate) {
+    if (s.lightCount === 0) return 'end-light'
+    if (s.hasHeavy) return 'end-heavy'
+    const w = lateWindow(s.intervals, s.at, 120_000, 6, 90_000)
+    return w !== null && w.every(v => v.pct < 100 / s.cores) ? 'end-low' : null
+  }
+  if (s.hasHeavy || s.lightCount === 0 || s.at < s.cooldownUntil) return null
+  const w = lateWindow(s.intervals, s.at, 60_000, 3, 45_000)
+  return w !== null && w.every(v => v.pct >= 200 / s.cores) ? 'start' : null
+}
+
+// ── who uses the CPU (0.5, F1) ──────────────────────────────────────────────────────────────────────────────────
+
+export const BREAKDOWN_MAX_AGE_MS = 15 * 60_000
+
+export type CpuBreakdown = {
+  /** The snapshot's whole-machine CPU and when it was taken. */
+  total: number
+  at: number
+  /** The open Claude sessions' share (capped at `total` when approximate). */
+  claude: number
+  /** The parts may overlap or exceed the total: shown as "about", with no unattributed figure. */
+  approx: boolean
+  /** Up to 3 programs outside every session tree, ≥ 1 %, highest first. */
+  outside: { name: string; pct: number }[]
+  /** Σ CPU of every process outside the session trees. */
+  outsideAll: number
+  /** CPU no readable process accounts for; null when approximate. */
+  unattributed: number | null
+}
+
+/**
+ * 0.5 (F1): split the snapshot's CPU into the open Claude sessions, the top programs outside them, and what no
+ * readable process accounts for. Null without a usable snapshot (no CPU figure, or older than 15 min).
+ */
+export function cpuBreakdown(snap: Snapshot | null, records: readonly Slot[], at: number): CpuBreakdown | null {
+  if (snap === null || snap.cpu === null || at - snap.at > BREAKDOWN_MAX_AGE_MS) return null
+  const live = records.filter(r => !isSlotEnded(r, at))
+  const union = new Set<string>()
+  for (const r of live) for (const k of r.tree) union.add(k)
+  const matched = live.filter(r => r.load !== null && r.load.at === snap.at && r.load.cpu !== null)
+  let claude = matched.reduce((s, r) => s + (r.load!.cpu ?? 0), 0)
+  // Overlap between matched records: a nested session may be counted in its parent's figure too.
+  let overlap = false
+  const trees = matched.map(r => new Set(r.tree))
+  for (let i = 0; i < matched.length && !overlap; i++) {
+    for (let j = 0; j < matched.length && !overlap; j++) {
+      if (i === j) continue
+      const a = matched[i]!
+      const rootKey = a.rootPid !== null && a.rootCreated !== null ? `${a.rootPid}@${a.rootCreated}` : null
+      if (rootKey !== null && trees[j]!.has(rootKey)) overlap = true
+      else if (j > i && a.tree.some(k => trees[j]!.has(k))) overlap = true
+    }
+  }
+  // Records with no figure for this snapshot: their processes in no matched tree, each counted once.
+  const covered = new Set<string>()
+  for (const t of trees) for (const k of t) covered.add(k)
+  const procs = new Map(snap.procs.map(p => [keyOf(p), p] as const))
+  for (const r of live) {
+    if (matched.includes(r)) continue
+    for (const k of r.tree) {
+      if (covered.has(k)) continue
+      covered.add(k)
+      claude += procs.get(k)?.cpuPct ?? 0
+    }
+  }
+  const others = snap.procs.filter(p => !union.has(keyOf(p)) && p.cpuPct !== null)
+  const outsideAll = others.reduce((s, p) => s + (p.cpuPct ?? 0), 0)
+  const outside = others
+    .filter(p => (p.cpuPct ?? 0) >= 1)
+    .sort((a, b) => (b.cpuPct ?? 0) - (a.cpuPct ?? 0))
+    .slice(0, 3)
+    .map(p => ({ name: p.name, pct: p.cpuPct! }))
+  const total = snap.cpu
+  const approx = overlap || claude + outsideAll > total + 2
+  return {
+    total, at: snap.at, approx, outside, outsideAll,
+    claude: approx ? Math.min(claude, total) : claude,
+    unattributed: approx ? null : Math.max(0, total - claude - outsideAll),
+  }
+}
+
+/** 0.5 (F1): the breakdown as one or two sentences for a refusal, `/load` or the overload warning. */
+export function breakdownText(b: CpuBreakdown, at: number): string {
+  const ageMin = Math.round((at - b.at) / 60_000)
+  const age = ageMin < 1 ? 'As of less than a minute ago' : `As of ${ageMin} min ago`
+  const parts = [`Claude sessions ${b.approx ? 'about ' : ''}${pct(b.claude)}`]
+  if (b.outside.length > 0) parts.push(`outside Claude: ${b.outside.map(o => `${o.name} ${pct(o.pct)}`).join(', ')}`)
+  if (b.unattributed !== null && b.unattributed >= 5) {
+    parts.push(`${pct(b.unattributed)} not attributed to a readable process (system or elevated processes this user cannot read, short-lived processes, or timing)`)
+  }
+  let text = `${age}: ${parts.join('; ')}.`
+  const away = b.outsideAll + (b.unattributed ?? 0)
+  if (away > b.total / 2) {
+    text += " Most of the load is outside the Claude sessions' readable processes or unattributed; if the named programs are not needed now, tell the user, who may pause them."
+  }
+  return text
+}
+
 // ── deltas ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** Whether two samples are close enough apart for rates: a quarter to three times the interval. */

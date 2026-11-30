@@ -259,3 +259,117 @@ test('with the guardian off, nothing is ever sent to the closer', { options: { i
   expect(calls.filter(c => c.script === 'windows.ps1').length).toBeGreaterThan(3)
   expect(calls.some(c => c.script === 'close-windows.ps1')).toBe(false)
 })
+
+// ── 0.5 F3b: heavy work found by CPU ────────────────────────────────────────────────────────────────────────────
+
+/** The keeper stream (as in the job keeper test) and a Bash call that returns only when the test lets it. */
+function lateHarness(on: any) {
+  const lines: string[] = []
+  let wake: (() => void) | null = null
+  const push = (line: string) => { lines.push(`${line}\n`); wake?.() }
+  on('process.spawn', async function* () {
+    for (;;) {
+      while (lines.length > 0) yield { stream: 'stdout', text: lines.shift()! }
+      await new Promise<void>(r => { wake = r })
+    }
+  })
+  const keeper = (cpuSec: number, tMs: number) =>
+    JSON.stringify({ v: 1, t: ft(tMs), cpu: String(Math.round(cpuSec * 1e7)), active: 3, members: 3, ws: 1024 ** 3, assigned: 3, failed: 0, pids: [100, 900] })
+  let release: () => void = () => {}
+  const gate = new Promise<void>(r => { release = r })
+  on('tool.call', async () => {
+    await gate
+    return { result: { stdout: 'ok', stderr: '', interrupted: false }, text: 'ok' }
+  })
+  return { push, keeper, release: () => release() }
+}
+
+const lateClaims = (files: Map<string, string>) =>
+  [...files].filter(([k]) => k.startsWith(`${BASE}/heavy/`)).flatMap(([, v]) => {
+    try { return (JSON.parse(v) as { claims?: { phrase: string; late?: boolean; kind: string }[] }).claims ?? [] } catch { return [] }
+  }).filter(c => c.late === true)
+
+test('0.5 F3b: a light call while the session uses 2+ cores for 60 s makes one late claim; it ends when the call returns', { options: { intervalMinutes: 5 } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const calls: Call[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, calls, [sample(100, '1000', '2000', false), sample(100, '1600', '3000', false)])
+  const h = lateHarness(on)
+  h.push(h.keeper(0, T0))
+  await $.session.start({ cwd: '/work/my-project', surface: 'terminal', isInteractive: true } as any)
+  await clock.advance(3_000)
+  const running = $.tool.call({ tool: 'Bash', command: 'node tools/chain.cjs' } as any)
+  // 4 cores: 2 cores' worth is 50 %. Each 15-s interval at 60 %: 36 s of CPU.
+  for (let i = 1; i <= 6; i++) {
+    h.push(h.keeper(i * 36, T0 + 3_000 + i * 15_000))
+    await clock.advance(15_000)
+  }
+  const late = lateClaims(files)
+  expect(late.map(c => [c.phrase, c.kind])).toEqual([['heavy work found by CPU', 'fg']])
+  // Still busy: still one claim, never turned into a background hold.
+  for (let i = 7; i <= 12; i++) {
+    h.push(h.keeper(i * 36, T0 + 3_000 + i * 15_000))
+    await clock.advance(15_000)
+  }
+  expect(lateClaims(files).map(c => c.kind)).toEqual(['fg'])
+  h.release()
+  await running
+  await clock.advance(31_000)
+  expect(lateClaims(files)).toEqual([])
+})
+
+test('0.5 F3b (code r1 #4): after a reload, an adopted late claim is kept while the session stays busy, never as a background hold, and ends once it is quiet', { options: { intervalMinutes: 5 } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const calls: Call[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, calls, [sample(100, '1000', '2000', false), sample(100, '1600', '3000', false)])
+  const h = lateHarness(on)
+  files.set(`${BASE}/heavy/slot-00.json`, JSON.stringify({ v: 1, sessionId: 'me-session', gen: 3, claims: [
+    { id: 'old-1', inc: 'old', agent: null, phrase: 'heavy work found by CPU', project: 'my-project', claimAt: T0 - 60_000, kind: 'fg', deadline: T0 + 60_000, late: true },
+  ] }))
+  h.push(h.keeper(0, T0))
+  await $.session.start({ cwd: '/work/my-project', surface: 'terminal', isInteractive: true } as any)
+  // No light call this incarnation knows of; the work goes on at 60 % of 4 cores for 4 minutes.
+  let cpu = 0
+  for (let i = 1; i <= 16; i++) {
+    cpu += 36
+    h.push(h.keeper(cpu, T0 + i * 15_000))
+    await clock.advance(15_000)
+  }
+  expect(lateClaims(files).map(c => [c.phrase, c.kind])).toEqual([['heavy work found by CPU', 'fg']])
+  // It ends: under one core's worth (25 %) for 2 minutes.
+  for (let i = 17; i <= 26; i++) {
+    cpu += 3
+    h.push(h.keeper(cpu, T0 + i * 15_000))
+    await clock.advance(15_000)
+  }
+  expect(lateClaims(files)).toEqual([])
+  const all = [...files].filter(([k]) => k.startsWith(`${BASE}/heavy/`)).flatMap(([, v]) => (JSON.parse(v) as { claims: { kind: string }[] }).claims)
+  expect(all.filter(c => c.kind === 'bg')).toEqual([])
+})
+
+test('0.5 F3b: a quiet session with a light call makes no late claim; an adopted late claim ends once the session is quiet', { options: { intervalMinutes: 5 } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const calls: Call[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, calls, [sample(100, '1000', '2000', false), sample(100, '1600', '3000', false)])
+  const h = lateHarness(on)
+  // An older incarnation's late claim, adopted with this session's heavy file.
+  files.set(`${BASE}/heavy/slot-00.json`, JSON.stringify({ v: 1, sessionId: 'me-session', gen: 3, claims: [
+    { id: 'old-1', inc: 'old', agent: null, phrase: 'heavy work found by CPU', project: 'my-project', claimAt: T0 - 60_000, kind: 'fg', deadline: T0 + 60_000, late: true },
+  ] }))
+  h.push(h.keeper(0, T0))
+  await $.session.start({ cwd: '/work/my-project', surface: 'terminal', isInteractive: true } as any)
+  await clock.advance(3_000)
+  const running = $.tool.call({ tool: 'Bash', command: 'node tools/chain.cjs' } as any)
+  // 10 % of 4 cores: well under 2 cores' worth, and under one core's for 2 minutes.
+  for (let i = 1; i <= 9; i++) {
+    h.push(h.keeper(i * 6, T0 + 3_000 + i * 15_000))
+    await clock.advance(15_000)
+  }
+  expect(lateClaims(files)).toEqual([])
+  const all = [...files].filter(([k]) => k.startsWith(`${BASE}/heavy/`)).flatMap(([, v]) => (JSON.parse(v) as { claims: { kind: string }[] }).claims)
+  expect(all.filter(c => c.kind === 'bg')).toEqual([])
+  h.release()
+  await running
+})

@@ -5,7 +5,7 @@
 every session's share of CPU and memory, warns you when the machine stays overloaded, and can clean up the
 processes that sessions leave behind.**
 
-[![version 0.2.0](https://img.shields.io/badge/version-0.2.0-1F3A5F)](.claude-plugin/plugin.json)
+[![version 0.5.0](https://img.shields.io/badge/version-0.5.0-1F3A5F)](.claude-plugin/plugin.json)
 [![Claude Code mod](https://img.shields.io/badge/Claude%20Code-mod-2E7D6B)](#install)
 [![license MIT](https://img.shields.io/badge/license-MIT-2E7D6B)](LICENSE)
 [![by SkillEra](https://img.shields.io/badge/by-SkillEra-22262B)](https://skillera.io)
@@ -93,6 +93,7 @@ Settings live in `/config` under chaos-guardian:
 | **Long hold (minutes)** | 15 | A heavy command running this long keeps running but no longer takes a slot, 5 to 120. |
 | **Let programs leave the session's job (Windows)** | off | On: programs may leave the counting job (0.3 behaviour). Turn on only if a program fails to start. |
 | **Heavy commands** | tests, builds, lint, `tsc`, `codex exec`, `git push` | The list that counts as heavy (see *Pacing*). |
+| **Catch heavy work in scripts** | on | Reads a script a command runs for heavy commands; on Windows also notices a light command that turns heavy while it runs (see *Pacing*). |
 | **Background hold (minutes)** | 60 | How long a background heavy command may stay untracked before you are alerted (it keeps the slot until there is evidence it ended), 5 to 120. |
 | **Resume when the slot is free** | on | An idle session whose heavy command was refused gets a new turn when the slot frees. |
 | **Pacing memory limit (%)** | 80 | A heavy command does not start while committed memory (RAM + page file) is at or above this, 50 to 95. |
@@ -130,9 +131,17 @@ A heavy command starts only when all of these hold:
 committed memory at the **Memory warning** level still holds it, because that is where a crash is near.
 
 Otherwise the command is not run and Claude reads why: who holds the slot and for how long, or the CPU or memory
-figure. It is told to go on with other work, not to sleep or retry in a loop. When the slot frees, the first
-waiting session gets a toast, a row above the prompt and a note for its Claude. If that session is idle and
-**Resume when the slot is free** is on, the note starts a turn so the work carries on.
+figure. A CPU refusal also says who uses the CPU: the Claude sessions' share, the top programs outside them
+(OneDrive, svchost, …) and how much no readable process accounts for, so a busy computer is not blamed on a
+session. Claude is told to go on with other work and not to retry for 2 minutes; a retry sooner is refused without
+a new check. When the command may run (a slot frees, or the CPU or memory that refused it falls back under the
+limit), the first waiting session gets a toast, a row above the prompt and a note for its Claude that says why it
+waited. If that session is idle and **Resume when the slot is free** is on, the note starts a turn so the work
+carries on. A command refused for CPU is offered again only once the CPU is 5 points under the limit.
+
+On a computer with 8 or more logical processors, Claude gets one hint per command when a test runner starts with
+no worker cap (`--maxWorkers`, `--workers`, a wide `pytest -n`): one run can otherwise take every core. The command
+is never changed.
 
 - **Background runs keep the slot** until there is evidence they ended: the task notification, `GetTask` or
   `TaskStop`, the session's list of running tasks, the end of the sub-agent that started it, or its processes
@@ -148,8 +157,20 @@ waiting session gets a toast, a row above the prompt and a note for its Claude. 
   age.
 - **You stay in charge.** `/pace allow` lets one command through now; `/pace off` stops pacing in this session.
   It is cooperative: a heavy program started some other way (a terminal of your own) is not paced, but it does
-  count toward the CPU and memory checks. A heavy command hidden inside a script (`./run-all.sh`) is not
-  recognized; add the script's name to **Heavy commands**.
+  count toward the CPU and memory checks.
+- **Heavy work inside scripts** (**Catch heavy work in scripts**, on). When a command runs a script
+  (`bash push.sh`, `./run-all.sh`, `node chain.cjs`, `python task.py`, `pwsh -File x.ps1`), chaos-guardian reads
+  the file (up to 256 KB; it never runs it) and looks for heavy commands: every command in a shell script, the
+  command passed to `exec`/`spawn`/`execa`/`` $`…` `` in JavaScript (and step tables whose `cmd` such a call
+  reads), and `subprocess`/`os.system` in Python. The claim others see says `<phrase> (script)`, never the script's
+  name. Limits: only the script the command names (not scripts it runs in turn); one literal `cd` before it is
+  understood, not other shell state; a command built at run time is not seen; an interpreter option chaos-guardian
+  does not know means the file is not read; in JavaScript and Python only the first 200 calls are read, each up to
+  4,000 characters, and a Python f-string, or a triple-quoted string that spans lines or contains its own quote mark, is not read as a
+  command; only here-docs with a plain-word delimiter are understood (`<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`,
+  `<<\EOF`), and the body of any other here-doc is read as commands. **On Windows** a session whose light command keeps 2 or more cores
+  busy for a minute also takes a slot, as "heavy work found by CPU", until the command ends or its CPU falls under
+  one core for 2 minutes. You can still add a script's name to **Heavy commands**.
 
 ## Crash log
 
@@ -247,6 +268,12 @@ Windows counts the CPU time of every member, ended ones included.
   "Processor Utility", which adds turbo speed and reads higher than the time-busy figure shown here.
 - The keeper uses about 100 MB of memory and a second of CPU at start, then almost nothing.
 - Turn it off with **Count every process**. The row then marks CPU with `≈`, and `/load` says so.
+- A background heavy command keeps its slot while any process it started lives: on each check, processes whose
+  parent is already tracked join it, so a pre-push hook that starts test workers minutes later is followed as long
+  as each link in the chain is seen once. A program that starts and exits between two checks leaves its children
+  untracked; the claim then ends when the tracked processes do. The CPU limit still holds new heavy commands while
+  those children keep the computer busy.
+- Slot files (`heavy/slot-NN.json`) of ended sessions stay behind empty. They hold nothing and are reused.
 
 On macOS there is no job object. The row shows `≈` there too, and `/load` shows how much of the computer's CPU no
 open session accounts for.

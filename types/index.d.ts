@@ -141,6 +141,12 @@ export type Claim = {
   offer?: 'sending' | 'sent' | 'quiet'
   /** When the offer was made; any offer ends OFFER_MS after it. */
   offerAt?: number | null
+  /** wait (0.5, B1): the limit that refused it last; absent (a 0.4 ticket) reads as `slot`. */
+  why?: 'slot' | 'queue' | 'cpu' | 'mem'
+  /** wait (0.5, B2): the CPU or commit reading that refused it, 0–100 rounded (cpu/mem only). */
+  whyPct?: number
+  /** fg (0.5, F3b): a late claim, found by the session's CPU while a light command ran. */
+  late?: boolean
 }
 
 /** `heavy/slot-NN.json`: every claim of the session holding slot NN; `gen` rises on each takeover. */

@@ -39,24 +39,86 @@ export function normExe(word: string): string {
 
 type Segment = string[]
 
+/** One here-doc operator on a line: its terminator word, whether `<<-` strips tabs, and where it is. */
+export type HeredocOp = { word: string; tabs: boolean; start: number; end: number }
+
+/**
+ * Every here-doc operator (`<<WORD`, `<<-WORD`, `<<'WORD'`, `<<"WORD"`) on a bash line, outside quotes and
+ * comments, in order (0.5 code r3 #1, #2). `<<<` here-strings and `$((1<<2))` are not operators.
+ */
+export function heredocOps(line: string): HeredocOp[] {
+  const out: HeredocOp[] = []
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i]!
+    if (c === '\\') { i++; continue }
+    if (c === "'") { const j = line.indexOf("'", i + 1); if (j < 0) break; i = j; continue }
+    if (c === '"') {
+      let j = i + 1
+      while (j < line.length && line[j] !== '"') { if (line[j] === '\\') j++; j++ }
+      if (j >= line.length) break
+      i = j
+      continue
+    }
+    if (c === '#' && (i === 0 || /[\s;|&(]/.test(line[i - 1]!))) break
+    // Code r4 #2: `((…))` and `$((…))` are arithmetic; a `<<` inside is a shift.
+    if (c === '(' && line[i + 1] === '(') {
+      let depth = 0
+      let j = i
+      for (; j < line.length; j++) {
+        if (line[j] === '(') depth++
+        else if (line[j] === ')' && --depth === 0) break
+      }
+      if (j >= line.length) break
+      i = j
+      continue
+    }
+    if (c === '<' && line[i + 1] === '<' && line[i + 2] !== '<' && line[i - 1] !== '<') {
+      // Code r4 #3: `<<\EOF` too. Only a plain word is a delimiter (README › limits).
+      // Code r5 #1: the word must end the token (`<<EOF-X` is another delimiter: not understood, not dropped).
+      const m = line.slice(i).match(/^<<(-?)[ \t]*\\?(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2(?=$|[\s;|&<>()])/)
+      if (m) {
+        out.push({ word: m[3]!, tabs: m[1] === '-', start: i, end: i + m[0].length })
+        i += m[0].length - 1
+        continue
+      }
+      i++
+    }
+  }
+  return out
+}
+
+/**
+ * Bash lines with here-doc bodies and terminators dropped; every operator on an opener line is honoured, bodies in
+ * order. `strip` also takes the operators off the opener line (so a later pass finds nothing half-open).
+ */
+export function dropHeredocs(text: string, strip = false): string {
+  const out: string[] = []
+  const pending: { word: string; tabs: boolean }[] = []
+  for (const line of text.split('\n')) {
+    if (pending.length > 0) {
+      const end = pending[0]!
+      // Code r4 #1: the terminator matches exactly (a CRLF's CR aside); `<<-` strips leading tabs only.
+      const l = line.replace(/\r$/, '')
+      if ((end.tabs ? l.replace(/^\t+/, '') : l) === end.word) pending.shift()
+      continue
+    }
+    const ops = heredocOps(line)
+    pending.push(...ops)
+    if (!strip || ops.length === 0) { out.push(line); continue }
+    let kept = ''
+    let from = 0
+    for (const o of ops) { kept += `${line.slice(from, o.start)} `; from = o.end }
+    out.push(kept + line.slice(from))
+  }
+  return out.join('\n')
+}
+
 /** Drops here-doc bodies (bash) and here-strings / block comments (PowerShell): they are data, not commands. */
 function dropData(text: string, shell: Shell): string {
   if (shell === 'powershell') {
     return text.replace(/@'[\s\S]*?\n'@/g, ' ').replace(/@"[\s\S]*?\n"@/g, ' ').replace(/<#[\s\S]*?#>/g, ' ')
   }
-  const lines = text.split('\n')
-  const out: string[] = []
-  let end: { word: string; tabs: boolean } | null = null
-  for (const line of lines) {
-    if (end !== null) {
-      if ((end.tabs ? line.replace(/^\t+/, '') : line).trim() === end.word) end = null
-      continue
-    }
-    out.push(line)
-    const m = line.match(/<<(-?)\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?/)
-    if (m) end = { word: m[2]!, tabs: m[1] === '-' }
-  }
-  return out.join('\n')
+  return dropHeredocs(text)
 }
 
 /**
@@ -290,6 +352,84 @@ export function heavyPhrase(command: string, shell: Shell, phrases: string[][], 
   return null
 }
 
+// ── one job that takes every core (0.5, F4) ─────────────────────────────────────────────────────────────────────
+
+/** Options that already cap a runner's workers, exact names only (0.5 r2 #10). `v`: takes a value. */
+const WORKER_OPTS: Record<'vitest' | 'jest' | 'playwright' | 'pytest', { long: string[]; flags: string[]; short: string[] }> = {
+  vitest: {
+    long: ['--maxWorkers', '--poolOptions.threads.maxThreads', '--poolOptions.forks.maxForks', '--poolOptions.threads.singleThread', '--poolOptions.forks.singleFork'],
+    flags: ['--no-file-parallelism', '--poolOptions.threads.singleThread', '--poolOptions.forks.singleFork'], short: [],
+  },
+  jest: { long: ['--maxWorkers', '--max-workers'], flags: ['--runInBand', '-i'], short: ['-w'] },
+  playwright: { long: ['--workers'], flags: [], short: ['-j'] },
+  pytest: { long: [], flags: [], short: ['-n'] },
+}
+
+/** Whether `words` set a worker option of `runner`: `--x=v`, `--x v`, a flag, or `-w n`. */
+export function hasWorkerOption(words: readonly string[], runner: keyof typeof WORKER_OPTS): boolean {
+  const o = WORKER_OPTS[runner]
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!
+    if (o.flags.includes(w)) return true
+    const eq = w.indexOf('=')
+    const name = eq > 0 ? w.slice(0, eq) : w
+    if (o.long.includes(name) && (eq > 0 || i + 1 < words.length)) return true
+    if (o.short.includes(w) && i + 1 < words.length) return true
+  }
+  return false
+}
+
+/** The value of pytest's `-n` (`auto` or a number), or null. */
+function pytestN(words: readonly string[]): number | 'auto' | null {
+  for (let i = 0; i < words.length; i++) {
+    const v = words[i] === '-n' ? words[i + 1] : words[i]!.startsWith('-n') && words[i]!.length > 2 ? words[i]!.slice(2).replace(/^=/, '') : undefined
+    if (v === undefined) continue
+    if (v === 'auto' || v === 'logical') return 'auto'
+    const n = Number(v)
+    return Number.isInteger(n) && n > 0 ? n : null
+  }
+  return null
+}
+
+/**
+ * 0.5 (F4): the one-line hint for a heavy test runner that sets no worker cap on a computer with 8+ logical
+ * processors, worded for the runner; null when none applies. A hint only: the command is never rewritten.
+ */
+export function workerHint(command: string, shell: Shell, phrase: string, cores: number): string | null {
+  if (!Number.isFinite(cores) || cores < 8) return null
+  const k = Math.max(2, Math.round(cores / 4))
+  const p = phrase.split(' ')
+  let words: string[] | null = null
+  const find = (text: string, sh: Shell, depth: number): void => {
+    if (depth > 3 || words !== null) return
+    for (const seg of segments(text.slice(0, 20_000), sh)) {
+      const cw = commandWords(seg)
+      if (cw === null) continue
+      if ('inner' in cw) find(cw.inner, cw.shell, depth + 1)
+      else if (matchWords(cw.words, [p]) !== null) words = cw.words.slice(p.length)
+      if (words !== null) return
+    }
+  }
+  find(command, shell, 0)
+  if (words === null) return null
+  const after = words as string[]
+  const open = `chaos-guardian pacing: this computer has ${cores} logical processors shared by other Claude sessions; unless the user wants full speed,`
+  if (phrase === 'vitest' || phrase === 'jest') {
+    return hasWorkerOption(after, phrase) ? null : `${open} add \`--maxWorkers=${k}\` to ${phrase}.`
+  }
+  if (phrase === 'playwright test') return hasWorkerOption(after, 'playwright') ? null : `${open} add \`--workers=${k}\` to playwright test.`
+  if (phrase === 'pytest') {
+    const n = pytestN(after)
+    return n === 'auto' || (typeof n === 'number' && n > k) ? `${open} use \`-n ${k}\` for pytest.` : null
+  }
+  if (/^(npm|pnpm|yarn|bun) run test/.test(phrase)) {
+    const dd = after.indexOf('--')
+    const passed = dd >= 0 ? after.slice(dd + 1) : []
+    return hasWorkerOption(passed, 'vitest') || hasWorkerOption(passed, 'jest') ? null : `${open} if this script runs Vitest or Jest, pass \`-- --maxWorkers=${k}\`.`
+  }
+  return null
+}
+
 // ── claims (P2, K1–K3, O2) ──────────────────────────────────────────────────────────────────────────────────────
 
 export const TICK_MS = 30_000
@@ -343,6 +483,46 @@ export function bypass(
   return null
 }
 
+// ── offers that hold (0.5, B1, B2) ──────────────────────────────────────────────────────────────────────────────
+
+/** Why a wait ticket waits (0.5): the limit that refused it last. */
+export type WaitWhy = 'slot' | 'queue' | 'cpu' | 'mem'
+
+/** A ticket's reason; a 0.4 ticket has none and reads as `slot`. */
+export const whyOf = (c: Pick<Claim, 'why'>): WaitWhy => c.why ?? 'slot'
+
+/** Points under a limit that a reading must be, for the limit that refused the waiter (memory's rule since 0.3). */
+export const OFFER_HYSTERESIS = 5
+
+/**
+ * 0.5 (B1): whether a waiter may be offered the slot now: every limit admit would apply passes, and the one that
+ * refused this waiter passes with OFFER_HYSTERESIS to spare. An unknown reading passes, as it does in admit.
+ */
+export function offerable(why: WaitWhy, cpu: number | null, commit: number | null, cfg: { pacingCpu: number; commitLimit: number }): boolean {
+  if (cpu !== null && cpu >= cfg.pacingCpu - (why === 'cpu' ? OFFER_HYSTERESIS : 0)) return false
+  if (commit !== null && commit >= cfg.commitLimit - (why === 'mem' ? OFFER_HYSTERESIS : 0)) return false
+  return true
+}
+
+/** 0.5 (B2): the band row and toast word for an offer, by the reason the waiter waited. */
+export const offerLabel = (why: WaitWhy) =>
+  why === 'cpu' ? 'CPU back under the limit' : why === 'mem' ? 'memory back under the limit' : 'heavy slot free'
+
+/**
+ * 0.5 (B2): why it waited, for the text Claude reads when offered: "because …". `now` is the current reading of the
+ * limit that refused it; `limit` that limit.
+ */
+export function waitedBecause(why: WaitWhy, whyPct: number | undefined, now: number | null, limit: number): string {
+  const nowText = now === null ? '' : `; it is now ${Math.round(now)}%`
+  if (why === 'cpu') return `because the computer's CPU was ${whyPct === undefined ? 'high' : `at ${whyPct}%`} (limit ${limit}%)${nowText}`
+  if (why === 'mem') return `because the computer's memory was ${whyPct === undefined ? 'high' : `${whyPct}%`} committed (limit ${limit}%)${nowText}`
+  return 'because the heavy slots were full'
+}
+
+/** Every phrase written to the shared folder is at most this long (asClaim rejects longer, 0.5 r1 #11). */
+export const PHRASE_MAX = 80
+export const clipPhrase = (p: string) => (p.length <= PHRASE_MAX ? p : `${p.slice(0, PHRASE_MAX - 1)}…`)
+
 /** What a reader knows about one slot's heavy file. */
 export type SeenFile = {
   slot: number
@@ -385,6 +565,9 @@ function asClaim(v: unknown, at: number): Claim | null {
   if (c.offerId !== undefined && (typeof c.offerId !== 'string' || !ID.test(c.offerId))) return null
   if (c.offer !== undefined && c.offer !== 'sending' && c.offer !== 'sent' && c.offer !== 'quiet') return null
   if (c.offerAt !== undefined && c.offerAt !== null && !isTime(c.offerAt, at)) return null
+  if (c.why !== undefined && c.why !== 'slot' && c.why !== 'queue' && c.why !== 'cpu' && c.why !== 'mem') return null
+  if (c.whyPct !== undefined && (typeof c.whyPct !== 'number' || !Number.isFinite(c.whyPct) || c.whyPct < 0 || c.whyPct > 100)) return null
+  if (c.late !== undefined && typeof c.late !== 'boolean') return null
   return c
 }
 
@@ -519,7 +702,20 @@ export function holderText(h: Holder, at: number): string {
   return `${who} has run a heavy command (${h.claim.phrase})${how} for ${minutesSince(at, h.claim.claimAt)} min`
 }
 
-export const DONT_POLL = 'Do not retry now, and do not sleep or poll for it. Keep working on what needs no heavy command: plan or review the next step, read and edit code, write docs or tests, run one test file directly, prepare the commit. chaos-guardian adds a note here when you may run it. End your turn only when none of that is left, and tell the user you are waiting for the heavy slot.'
+/**
+ * 0.5 (F4, r3 #10): for /pace, the holder session's share of the computer at its last load, when that load is at
+ * most 15 min old; '' otherwise. `load` is the holder's record's `load`.
+ */
+export function holderLoadText(load: { at: number; cpu: number | null } | null | undefined, at: number): string {
+  if (!load || load.cpu === null || at - load.at > 15 * 60_000 || at < load.at - 60_000) return ''
+  const mins = Math.max(0, Math.round((at - load.at) / 60_000))
+  return ` · its session uses ${Math.round(load.cpu)}% of the computer (${mins < 1 ? 'just now' : `${mins} min ago`})`
+}
+
+/** 0.5 (F2): a retry of the same command by the same caller within this long is refused without a new check. */
+export const RETRY_QUIET_MS = 2 * 60_000
+
+export const DONT_POLL = 'Do not try it again for at least 2 minutes (a retry sooner is refused without a new check), and do not sleep or poll for it. Keep working on what needs no heavy command: plan or review the next step, read and edit code, write docs or tests, run one test file directly, prepare the commit. chaos-guardian adds a note here when you may run it. End your turn only when none of that is left, and tell the user you are waiting for the heavy slot.'
 
 /** 0.3 (C13 K7): with resumeWhenFree on, an idle main loop is started again when the slot is offered to it. */
 export const RESUMES = ' If you end your turn, this session is resumed automatically when the slot is free.'
@@ -668,6 +864,37 @@ export function overByStopList(claims: readonly Claim[], tasks: readonly StopTas
 export function overByAgentEnd(claims: readonly Claim[], endedAgents: ReadonlySet<string>): string[] {
   return claims.filter(c => c.kind === 'bg' && c.endsWithAgent === true && c.agent !== null && endedAgents.has(c.agent)).map(c => c.id)
 }
+
+// ── light calls (0.5, F3b) ──────────────────────────────────────────────────────────────────────────────────────
+
+/** A light Bash/PowerShell call of this session: running (no taskId), or moved to the background (taskId). */
+export type LightCall = {
+  id: string; at: number; agent: string | null; taskId?: string; endsWithAgent?: boolean; convertedAt?: number
+  /** Code r1 #4: stands for the unknown work behind a late claim adopted after a reload; ends with that claim. */
+  adopted?: boolean
+}
+
+/** A background light call is dropped this long after it moved to the background, whatever else is known. */
+export const LIGHT_BG_MAX_MS = 4 * 60 * 60_000
+
+/** Background light calls a task notification says finished. */
+export const lightOverByNotice = (light: readonly LightCall[], finished: readonly string[]) =>
+  light.filter(l => l.taskId !== undefined && finished.includes(l.taskId)).map(l => l.id)
+
+/** Background light calls the main loop's Stop list no longer shows running (kept when moved within the margin). */
+export function lightOverByStopList(light: readonly LightCall[], tasks: readonly StopTask[] | undefined, stopAt: number): string[] {
+  if (!Array.isArray(tasks)) return []
+  const ids = new Set(tasks.filter(isRunning).map(t => t.id))
+  return light.filter(l => l.taskId !== undefined && (l.convertedAt ?? l.at) <= stopAt - STOP_MARGIN_MS && !ids.has(l.taskId)).map(l => l.id)
+}
+
+/** Background light calls that end with their sub-agent, whose sub-agent ended. */
+export const lightOverByAgentEnd = (light: readonly LightCall[], endedAgents: ReadonlySet<string>) =>
+  light.filter(l => l.taskId !== undefined && l.endsWithAgent === true && l.agent !== null && endedAgents.has(l.agent)).map(l => l.id)
+
+/** Background light calls past LIGHT_BG_MAX_MS. */
+export const lightExpired = (light: readonly LightCall[], at: number) =>
+  light.filter(l => l.taskId !== undefined && at - (l.convertedAt ?? l.at) > LIGHT_BG_MAX_MS).map(l => l.id)
 
 /** A claim no evidence can settle on its own: background, liveness unknown, no processes seen (K8). */
 export const isGhost = (c: Claim) => c.kind === 'bg' && c.unknownSince != null && (c.keys ?? []).length === 0

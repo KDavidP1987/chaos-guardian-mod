@@ -4,6 +4,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { Average, Claim, Flag, HeavyFile, Lease, PaceNote, PaceSignal, Proc, Slot, Snapshot } from '../types'
 import {
   addToAverage, asSlot, asSnapshot, bandText, bytes, decideLease, findIdle, findOrphans, findRoot, isSlotEnded,
+  breakdownText, cpuBreakdown, keeperIntervals, LATE_COOLDOWN_MS, lateDecision,
   keeperAt, keeperCpu, keeperMachineCpu, keeperStart, keyOf, loadOf, minutes, nextSnapshot, outsideSessions,
   parseKeeper, parseMac, parseProtected, parseWindows, pct, sessionTree, shortId, sustained, treeOf, withoutNested,
 } from './core'
@@ -13,8 +14,12 @@ import {
   asHeavyFile, finishedTasks, heavyPhrase, holderText, holders, holds, isGhost, isStandstill, isTaskOver, minutesSince, newDescendants,
   overByAgentEnd, overByStopList, parseCpuNowMac, parseCpuNowWindows, parseHeavyList, precheck, rankOf, refusalText, updateBackground,
   waiters, waits, bypass, bypassNote, defaultSlots, HEADROOM_CPU, LONG_HOLD_MS, MAX_WAIT_MS,
+  LIGHT_BG_MAX_MS, lightExpired, lightOverByAgentEnd, lightOverByNotice, lightOverByStopList,
+  clipPhrase, holderLoadText, offerable, offerLabel, RETRY_QUIET_MS, waitedBecause, whyOf, workerHint,
 } from './pacing'
-import type { Bypass, KeyCheck, PaceConfig, SeenFile, Shell, StopTask } from './pacing'
+import type { Bypass, KeyCheck, LightCall, PaceConfig, SeenFile, Shell, StopTask, WaitWhy } from './pacing'
+import { heavyInScript, SCRIPT_MAX_BYTES, scriptPaths, scriptRuns } from './scripts'
+import type { ScriptKind } from './scripts'
 import { capCommand, isCommitClear, isCommitHigh, keeperCommit, parseMemNowMac, parseMemNowWindows, warnStep } from './memguard'
 import {
   LOG_NAME, OUT_LINES, SCAN_UNITS, clip, exitOf, isClean, isCrash, lineOf, mask, parseHeader, parseLog, parseLogName,
@@ -92,6 +97,16 @@ const S = {
   /** 0.4: let programs leave the session's job (0.3 behaviour). Off: Git Bash's children stay counted. */
   allowBreakaway: false,
   heavyList: [] as string[][],
+  /** 0.5 (F3a): look inside a script a command runs (setting "Catch heavy work in scripts"). */
+  catchScripts: true,
+  /** 0.5 (F3b): this session's light Bash/PowerShell calls, running or moved to the background. */
+  light: [] as LightCall[],
+  lightN: 0,
+  /** 0.5 (F3b): the id of the late claim this incarnation made; null when none. */
+  lateId: null as string | null,
+  lateCooldownUntil: 0,
+  /** 0.5 (F3a): what each script read held, by absolute path; valid while mtimeMs and size are the same. */
+  scriptCache: new Map<string, { mtimeMs: number; size: number; phrase: string | null }>(),
   /** This module incarnation's id: only the incarnation named in $.state `writer` writes the heavy file. */
   inc: '',
   claimN: 0,
@@ -107,6 +122,12 @@ const S = {
   cpuCache: null as null | { at: number; cpu: number | null; source: string },
   allowUntil: 0,
   lastRefusal: new Map<string, number>(),
+  /** 0.5 (F2): when each `agent|phrase` was last refused by a full check (module-local: a reload means a full check). */
+  recentRefusal: new Map<string, number>(),
+  /** Logical processors, from the last snapshot read; 0 until one is read. */
+  cores: 0,
+  /** 0.5 (F4): phrases this session was already given the worker hint for. */
+  hinted: new Set<string>(),
   lastEpisodeAt: 0,
   storageFailed: false,
   bgTick: 0,
@@ -148,6 +169,49 @@ async function folder($: Engine) {
   const root = config ?? (home ? `${home.replace(/[\\/]+$/, '')}/.claude` : null)
   S.dir = root === null ? null : `${root}/chaos-guardian`
   return S.dir
+}
+
+/**
+ * 0.5 (F3a): the heavy phrase inside a script the command runs, as `<phrase> (script)`, or null. Stat, read
+ * (≤ 256 KB), stat again: cached only when both stats agree; read once more when they differ, then left alone.
+ * A missing or unreadable file is not heavy. No process is started.
+ */
+async function scriptPhrase($: Engine, command: string, shell: Shell): Promise<{ phrase: string; script: string } | null> {
+  const home = ((await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) ?? '').replace(/[\\/]+$/, '')
+  const runs = scriptRuns(command, shell, home)
+  if (runs.length === 0) return null
+  const cwd = await $.session.cwd()
+  for (const run of runs.slice(0, 4)) {
+    for (const path of scriptPaths(run, cwd, home)) {
+      const hit = await scriptFile($, path, run.kind)
+      if (hit === 'missing') continue
+      if (hit !== null) return { phrase: clipPhrase(`${hit} (script)`), script: baseName(path) }
+      break
+    }
+  }
+  return null
+}
+
+async function scriptFile($: Engine, path: string, kind: ScriptKind): Promise<string | null | 'missing'> {
+  const stat = async () => $.fs.stat(path).catch(() => null)
+  let a = await stat()
+  if (a === null || a.kind !== 'file') return 'missing'
+  const cached = S.scriptCache.get(path)
+  if (cached && cached.mtimeMs === a.mtimeMs && cached.size === a.size) return cached.phrase
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const text = await $.fs.read(path, { length: SCRIPT_MAX_BYTES }).then(String, () => null)
+    if (text === null) return null
+    const b = await stat()
+    if (b === null) return null
+    if (b.mtimeMs === a.mtimeMs && b.size === a.size) {
+      const phrase = heavyInScript(kind, text, S.heavyList)
+      if (S.scriptCache.size > 200) S.scriptCache.clear()
+      S.scriptCache.set(path, { mtimeMs: a.mtimeMs, size: a.size, phrase })
+      return phrase
+    }
+    a = b
+  }
+  return null
 }
 
 async function readJson($: Engine, path: string): Promise<unknown> {
@@ -306,6 +370,7 @@ async function readSnapshot($: Engine, at: number): Promise<Snapshot | null> {
   const base = await folder($)
   const snap = base === null ? null : asSnapshot(await readJson($, `${base}/snapshot.json`), at)
   // 0.4: with Heavy commands at once unset, the slots follow the computer's logical processors.
+  if (snap !== null) S.cores = snap.cores
   if (snap !== null && S.slotsAuto) S.pace = { ...S.pace, heavySlots: defaultSlots(snap.cores) }
   return snap
 }
@@ -405,7 +470,9 @@ async function sample($: Engine, at: number, mayClose: boolean) {
     snap.alert = { since: prev?.alert?.since ?? at, cpu: sus.cpu, mem: sus.mem }
     if (!prev?.alert) {
       const what = [sus.cpu ? 'CPU' : '', sus.mem ? 'memory' : ''].filter(Boolean).join(' and ')
-      $.ui.toast(`chaos-guardian: computer ${what} has stayed at ${S.cfg.threshold}% or more for ${minutes(S.cfg.sustainedMs)}`)
+      // 0.5 (F1): name the top programs outside the Claude sessions (the full breakdown is in /load).
+      const top = sus.cpu ? (cpuBreakdown(snap, slots, at)?.outside ?? []).map(o => `${o.name} ${pct(o.pct)}`).join(', ') : ''
+      $.ui.toast(`chaos-guardian: computer ${what} has stayed at ${S.cfg.threshold}% or more for ${minutes(S.cfg.sustainedMs)}${top ? ` · outside Claude: ${top}` : ''} · /load`)
     }
   }
   if (!(await stillHolder($))) return
@@ -769,16 +836,25 @@ async function save($: Engine): Promise<boolean> {
 }
 
 const newClaim = (kind: Claim['kind'], phrase: string, agent: string | null, at: number, deadline: number): Claim => ({
-  id: `${S.inc}-${++S.claimN}`, inc: S.inc, agent, phrase, project: project(), claimAt: at, kind, deadline,
+  id: `${S.inc}-${++S.claimN}`, inc: S.inc, agent, phrase: clipPhrase(phrase), project: project(), claimAt: at, kind, deadline,
 })
 
-function addWait(phrase: string, agent: string | null, at: number) {
+/**
+ * Records (or renews) the caller's place in line with why it waits (0.5, B1). A renewed refusal clears any earlier
+ * offer, so the ticket can be offered again (0.5 r1 #2: it used to stay reserved and lapse unoffered).
+ */
+function addWait(phrase: string, agent: string | null, at: number, why: WaitWhy, whyPct?: number) {
+  const reason = { why, ...(whyPct !== undefined && Number.isFinite(whyPct) ? { whyPct: Math.min(100, Math.max(0, Math.round(whyPct))) } : {}) }
   const w = S.mine.find(c => c.kind === 'wait' && c.agent === agent)
   if (w) {
-    S.mine = S.mine.map(c => (c === w ? { ...c, phrase, deadline: at + WAIT_LAPSE_MS, notifiedAt: null } : c))
+    S.mine = S.mine.map(c => {
+      if (c !== w) return c
+      const { offer: _o, offerId: _i, offerAt: _a, whyPct: _p, ...rest } = c
+      return { ...rest, phrase: clipPhrase(phrase), deadline: at + WAIT_LAPSE_MS, notifiedAt: null, ...reason }
+    })
   } else if (S.mine.length < CLAIM_CAP) {
     // At the cap the caller is still refused, only without a place in line (code review r2 #2).
-    S.mine = [...S.mine, { ...newClaim('wait', phrase, agent, at, at + WAIT_LAPSE_MS), since: at, notifiedAt: null }]
+    S.mine = [...S.mine, { ...newClaim('wait', phrase, agent, at, at + WAIT_LAPSE_MS), since: at, notifiedAt: null, ...reason }]
   }
 }
 
@@ -871,18 +947,21 @@ async function commitWarning($: Engine, at: number) {
 }
 
 /** The refusal the model reads; a repeat for the same agent within 2 minutes is one short line (D8). */
-async function refuse($: Engine, phrase: string, agent: string | null, reason: string, at: number): Promise<{ deny: string }> {
+async function refuse($: Engine, phrase: string, agent: string | null, reason: string, at: number, detail?: string): Promise<{ deny: string }> {
   const key = agent ?? 'main'
   const last = S.lastRefusal.get(key) ?? 0
   S.lastRefusal.set(key, at)
+  S.recentRefusal.set(`${key}|${phrase}`, at)
   logLine($, `PACE refused ${phrase}${agent ? ` [agent ${agent.slice(0, 8)}]` : ''}: ${reason}`)
   if (at - S.lastEpisodeAt > 10 * 60_000) $.ui.toast(`chaos-guardian paced ${phrase}: ${reason}`)
   S.lastEpisodeAt = at
   await note($, `⏸ paced: ${phrase} waits (${reason}) · /pace`, at, 5 * 60_000)
   // Only the main loop is woken (K2); a sub-agent's refusal does not promise it.
   const resumes = S.resumeWhenFree && S.isInteractive && agent === null
-  if (at - last < 2 * 60_000) return { deny: `chaos-guardian pacing: ${phrase} still waits (${reason}). ${dontPoll(resumes)}` }
-  return { deny: refusalText(phrase, reason, S.pace.heavySlots, resumes, S.pace.maxWaitMs) }
+  // 0.5 (F1): who uses the CPU, in the text Claude reads only (not the toast, band or log).
+  const more = detail ? ` ${detail}` : ''
+  if (at - last < 2 * 60_000) return { deny: `chaos-guardian pacing: ${phrase} still waits (${reason}).${more} ${dontPoll(resumes)}` }
+  return { deny: `${refusalText(phrase, reason, S.pace.heavySlots, resumes, S.pace.maxWaitMs)}${more}` }
 }
 
 type Admission = { id: string; note?: string } | { deny: string }
@@ -896,6 +975,21 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
       at = await $.clock.now()
     }
     if (S.record === null) return { id: '' }
+    // 0.5 (F2): the same command from the same caller, refused under 2 min ago and not offered since, is refused
+    // again before any read or renewal. /pace allow, an offer (persisted on the ticket) and the wait cap always get
+    // the full check; a different phrase does too.
+    if (S.allowUntil < at) {
+      const key = `${agent ?? 'main'}|${phrase}`
+      const last = S.recentRefusal.get(key)
+      // The ticket must still be this phrase's: one ticket per caller, and a later refusal replaces its phrase.
+      const w = S.mine.find(c => c.kind === 'wait' && c.agent === agent && c.phrase === phrase)
+      if (last !== undefined && at - last < RETRY_QUIET_MS && w !== undefined && w.offerAt == null && w.notifiedAt == null
+        && at - (w.since ?? w.claimAt) < (S.pace.maxWaitMs ?? Infinity)) {
+        logLine($, `PACE refused-repeat ${phrase}${agent ? ` [agent ${agent.slice(0, 8)}]` : ''}`)
+        const resumes = S.resumeWhenFree && S.isInteractive && agent === null
+        return { deny: `chaos-guardian pacing: ${phrase} still waits (refused ${Math.max(1, Math.round((at - last) / 1000))} s ago; no new check is made within 2 minutes). ${dontPoll(resumes)}` }
+      }
+    }
     const me = S.record.sessionId
     const deadline = (from: number) => from + Math.min(FG_MAX_TIMEOUT_MS, Math.max(1_000, timeoutMs)) + FG_SLACK_MS
     // A session that was asleep (no heartbeat for 2 ticks) may have lost its slot to a takeover meanwhile: it renews
@@ -940,7 +1034,7 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
     const isUnreadable = (hs: readonly { claim: unknown }[]) => hs.some(h => h.claim === null)
     if (!pre.ok && !isUnreadable(pre.holders)) by = await tryBypass(at)
     if (!pre.ok && by === null) {
-      addWait(phrase, agent, at)
+      addWait(phrase, agent, at, pre.why)
       await save($)
       const first = pre.why === 'queue'
         ? `${pre.ahead} earlier request${pre.ahead > 1 ? 's are' : ' is'} waiting for the heavy slot`
@@ -962,7 +1056,7 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
     if (by !== 'cap' && !isUnreadable(hs) && rankOf(hs, me, c.id) >= S.pace.heavySlots) by = await tryBypass(at2)
     if (by === null && rankOf(hs, me, c.id) >= S.pace.heavySlots) {
       S.mine = S.mine.filter(x => x.id !== c.id)
-      addWait(phrase, agent, at2)
+      addWait(phrase, agent, at2, 'slot')
       await save($)
       const other = hs.filter(h => h.claim?.id !== c.id).sort((a, b) => (a.claim?.claimAt ?? 0) - (b.claim?.claimAt ?? 0))[0]
       const why = other ? holderText(other, at2) : 'another heavy command started at the same moment'
@@ -973,9 +1067,10 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
     if (by !== 'cap' && cpu.cpu !== null && cpu.cpu >= S.pace.pacingCpu && (await tryBypass(at2)) === 'cap') by = 'cap'
     if (by !== 'cap' && cpu.cpu !== null && cpu.cpu >= S.pace.pacingCpu) {
       S.mine = S.mine.filter(x => x.id !== c.id)
-      addWait(phrase, agent, at2)
+      addWait(phrase, agent, at2, 'cpu', cpu.cpu)
       await save($)
-      return refuse($, phrase, agent, `The computer's CPU is at ${Math.round(cpu.cpu)}% (pacing limit ${S.pace.pacingCpu}%)`, at2)
+      const bd = cpuBreakdown(await readSnapshot($, at2), await readSlots($, at2), at2)
+      return refuse($, phrase, agent, `The computer's CPU is at ${Math.round(cpu.cpu)}% (pacing limit ${S.pace.pacingCpu}%)`, at2, bd ? breakdownText(bd, at2) : undefined)
     }
     // 0.3 (C6): commit memory. A missing reading lets the command run (missing data is not a broken state).
     const commit = await memNow($, at2)
@@ -989,13 +1084,14 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
     const memLimit = by === 'cap' ? S.commitWarn : S.commitLimit
     if (isCommitHigh(commit, memLimit)) {
       S.mine = S.mine.filter(x => x.id !== c.id)
-      addWait(phrase, agent, at2)
+      addWait(phrase, agent, at2, 'mem', commit!)
       S.commitHeld = true
       await save($)
       return refuse($, phrase, agent, `The computer's memory is ${Math.round(commit!)}% committed (pacing limit ${memLimit}%; RAM + page file). If you must run it, run a smaller part (one test file) or fewer workers`, at2)
     }
     if (dropWait(agent)) await save($)
     S.lastRefusal.delete(agent ?? 'main')
+    S.recentRefusal.delete(`${agent ?? 'main'}|${phrase}`)
     if (by !== null) {
       const text = bypassNote(phrase, by, cpu.cpu, waitedFrom === null ? 0 : at2 - waitedFrom)
       logLine($, `PACE ${by} ${phrase}${agent ? ` [agent ${agent.slice(0, 8)}]` : ''}`)
@@ -1037,8 +1133,36 @@ function agentEnded($: Engine, agentId: string) {
   }).catch(() => undefined)
 }
 
+/**
+ * 0.5 (F3b): a light call is tracked while it runs, and after it while its background task may run, so a session
+ * whose light command turns heavy can be noticed by its CPU. Tracking never changes the call.
+ */
+async function lightCall<T>($: Engine, e: { agentId?: unknown }, logged: (sent: any) => Promise<T>): Promise<T> {
+  const id = `${S.inc}-L${++S.lightN}`
+  const agent = typeof e.agentId === 'string' ? e.agentId : null
+  S.light = [...S.light, { id, at: await $.clock.now(), agent }]
+  let ran: T | undefined
+  try {
+    ran = await logged(e)
+    return ran
+  } finally {
+    const r = ran as { deny?: unknown; result?: { backgroundTaskId?: unknown; backgroundEndsWithFinalResponse?: unknown } } | undefined
+    const taskId = r?.deny === undefined && typeof r?.result?.backgroundTaskId === 'string' ? r.result.backgroundTaskId : null
+    if (taskId === null) S.light = S.light.filter(l => l.id !== id)
+    else {
+      const at = await $.clock.now().catch(() => Date.now())
+      const ends = agent !== null && r?.result?.backgroundEndsWithFinalResponse === true
+      S.light = S.light.map(l => (l.id === id ? { ...l, taskId, convertedAt: at, ...(ends ? { endsWithAgent: true } : {}) } : l))
+    }
+  }
+}
+
 /** The main loop stopped (0.3, C13 Q4): background claims its Stop list proves over are released. */
 function stopListed($: Engine, tasks: StopTask[] | undefined, stopAt: number) {
+  if (Array.isArray(tasks)) {
+    const over = lightOverByStopList(S.light, tasks, stopAt)
+    if (over.length > 0) S.light = S.light.filter(l => !over.includes(l.id))
+  }
   if (!Array.isArray(tasks)) return
   void enqueue(async () => {
     const over = overByStopList(S.mine, tasks, stopAt)
@@ -1134,14 +1258,39 @@ async function askRelease($: Engine, owner: string, claimId: string, at: number)
 }
 
 /** Tells this session's Claude, at its next request, that the slot is free for commands refused earlier. */
-async function appendFree($: Engine, phrases: string[], fromAgents = false) {
-  const list = [...new Set(phrases)].join(', ')
-  $.ui.toast(`chaos-guardian: the heavy slot is free; ${list} can run now`)
-  await note($, `▶ heavy slot free: ${list} can run now`, await $.clock.now(), 2 * 60_000)
+async function appendFree($: Engine, waiting: Claim[], fromAgents = false) {
+  const list = [...new Set(waiting.map(c => c.phrase))].join(', ')
+  // 0.5 (B2): worded by why they waited; one label when they share a reason, else the slot's.
+  const whys = [...new Set(waiting.map(whyOf))]
+  const label = whys.length === 1 ? offerLabel(whys[0]!) : 'heavy slot free'
+  // Code r1 #2: each waiter with its own reason; one sentence when they share it.
+  const now = await $.clock.now()
+  const groups = new Map<string, string[]>()
+  for (const c of waiting) {
+    const r = reasonOf(c, now)
+    const ps = groups.get(r) ?? []
+    if (!ps.includes(c.phrase)) ps.push(c.phrase)
+    groups.set(r, ps)
+  }
+  const because = groups.size <= 1
+    ? `${waiting.length > 1 || fromAgents ? 'they were' : 'it was'} refused earlier ${[...groups.keys()][0] ?? ''}`
+    : `they were refused earlier: ${[...groups].map(([r, ps]) => `${ps.join(', ')} ${r}`).join('; ')}`
+  $.ui.toast(`chaos-guardian: ${label}; ${list} can run now`)
+  await note($, `▶ ${label}: ${list} can run now`, now, 2 * 60_000)
   const text = fromAgents
-    ? `chaos-guardian pacing: the heavy slot is free now. Sub-agents of this session were refused earlier (${list}); if that work still matters, decide what to run next; do not rerun their commands yourself just because of this note.`
-    : `chaos-guardian pacing: the heavy slot is free now; you may run ${list} (it was refused earlier).`
+    ? `chaos-guardian pacing: sub-agents of this session may run ${list} now; ${because}. If that work still matters, decide what to run next; do not rerun their commands yourself just because of this note.`
+    : `chaos-guardian pacing: you may run ${list} now; ${because}.`
   await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } }).catch(() => undefined)
+}
+
+/** 0.5 (B2): "because …" for a waiter, with the current reading of the limit that refused it. */
+function reasonOf(c: Claim, at: number): string {
+  const why = whyOf(c)
+  // Code r1 #10: "it is now N %" only from a reading under a minute old.
+  const fresh = <T extends { at: number }>(r: T | null | undefined) => (r && at - r.at <= 60_000 ? r : null)
+  if (why === 'cpu') return waitedBecause(why, c.whyPct, fresh(S.cpuCache)?.cpu ?? null, S.pace.pacingCpu)
+  if (why === 'mem') return waitedBecause(why, c.whyPct, fresh(S.memCache)?.pct ?? null, S.commitLimit)
+  return waitedBecause(why, undefined, null, 0)
 }
 
 /**
@@ -1156,8 +1305,8 @@ async function offerSlot($: Engine, offered: Claim[], at: number) {
   const quiet = offered.filter(c => c !== wake)
   const ids = new Map(offered.map(c => [c.id, `${S.inc}-o${++S.offerN}`]))
   S.mine = S.mine.map(c => (quiet.some(q => q.id === c.id) ? { ...c, offer: 'quiet', offerId: ids.get(c.id), offerAt: at } : c))
-  const quietMain = quiet.filter(c => c.agent === null).map(c => c.phrase)
-  const quietSubs = quiet.filter(c => c.agent !== null).map(c => c.phrase)
+  const quietMain = quiet.filter(c => c.agent === null)
+  const quietSubs = quiet.filter(c => c.agent !== null)
   if (quietMain.length > 0) await appendFree($, quietMain)
   if (quietSubs.length > 0) await appendFree($, quietSubs, true)
   if (wake === undefined) return
@@ -1187,12 +1336,13 @@ async function submitWake($: Engine, wake: Claim, at: number) {
     // Not recorded: no turn is started on an unsaved offer; the note reaches the next request instead.
     S.sendingNow.delete(wake.id)
     S.mine = S.mine.map(c => (c.id === wake.id ? { ...c, offer: 'quiet' } : c))
-    await appendFree($, [wake.phrase])
+    await appendFree($, [wake])
     return
   }
-  $.ui.toast(`chaos-guardian: the heavy slot is free; resuming this session to run ${wake.phrase}`)
-  await note($, `▶ heavy slot free: resumed to run ${wake.phrase}`, at, 2 * 60_000)
-  const text = `chaos-guardian pacing: the heavy slot is free now. ${wake.phrase} was refused earlier because another session held it; you may run it now and carry on with the work it belonged to.`
+  const label = offerLabel(whyOf(wake))
+  $.ui.toast(`chaos-guardian: ${label}; resuming this session to run ${wake.phrase}`)
+  await note($, `▶ ${label}: resumed to run ${wake.phrase}`, at, 2 * 60_000)
+  const text = `chaos-guardian pacing: you may run ${wake.phrase} now; it was refused earlier ${reasonOf(wake, at)}. Carry on with the work it belonged to.`
   // Not awaited inside the pacing queue: the submitted turn's own heavy command must be able to enter it.
   // A rejected submit is no wake-up: the offer turns quiet and the note is appended instead (code review r1 #3).
   // A reload meanwhile hands the record to the new incarnation, which settles `sending` itself (code review r2 #1).
@@ -1208,7 +1358,7 @@ async function submitWake($: Engine, wake: Claim, at: number) {
         if (S.inc !== inc || (await read($, writerAtom)) !== inc) return
         S.sendingNow.delete(wake.id)
         S.mine = S.mine.map(c => (c.id === wake.id && c.offer === 'sending' ? { ...c, offer: isSent ? 'sent' : 'quiet' } : c))
-        if (!isSent) await appendFree($, [wake.phrase])
+        if (!isSent) await appendFree($, [wake])
         await save($)
       }),
     )
@@ -1216,6 +1366,60 @@ async function submitWake($: Engine, wake: Claim, at: number) {
 }
 
 /** The pacing part of every tick: signals, deadlines, background liveness, wait tickets, notification, heal. */
+/** The phrase of a late claim: the session's CPU, never one command (r1 #15). */
+const LATE_PHRASE = 'heavy work found by CPU'
+
+/**
+ * 0.5 (F3b): one late claim per session, from its job's CPU while a light call runs (Windows, keeper running).
+ * Runs in the tick before the fg→bg step: adopted late claims (an older incarnation's) are removed, the current
+ * one renewed, light calls' end evidence applied, then start or end decided.
+ */
+async function lateStep($: Engine, at: number) {
+  // Code r1 #4: a late claim adopted after a reload is taken over, not dropped: the light calls behind it are not
+  // known to this incarnation, so an `adopted` light entry stands for them until the claim ends (CPU under one
+  // core for 2 min, a heavy claim, no keeper, or 4 h). Any further late claim is dropped (one per session).
+  if (S.lateId === null) {
+    const adopted = S.mine.find(c => c.late === true)
+    if (adopted !== undefined) {
+      S.lateId = adopted.id
+      S.light = [...S.light, { id: `adopted-${adopted.id}`, at, agent: null, adopted: true }]
+      logLine($, `PACE late adopted ${adopted.id.slice(-6)}`)
+    }
+  }
+  S.mine = S.mine.filter(c => c.late !== true || c.id === S.lateId)
+  if (S.lateId !== null && !S.mine.some(c => c.id === S.lateId)) S.lateId = null
+  S.light = S.light.filter(l => !l.adopted || (S.lateId !== null && at - l.at <= LIGHT_BG_MAX_MS))
+  S.mine = S.mine.map(c => (c.id === S.lateId ? { ...c, deadline: at + FG_SLACK_MS } : c))
+  const gone = new Set([...lightOverByAgentEnd(S.light, await endedAgents($)), ...lightExpired(S.light, at)])
+  if (gone.size > 0) S.light = S.light.filter(l => !gone.has(l.id))
+  const able = S.catchScripts && S.isWindows && S.keeperState === 'running'
+  // Logical processors from the last snapshot read; none yet means no decision (lateDecision ends a late claim).
+  const cores = S.cores
+  // Just after a reload the keeper and the processor count may not be back yet: an adopted claim waits 2 min for them.
+  if ((!able || !(cores > 0)) && S.light.some(l => l.adopted && at - l.at < 120_000)) return
+  const d = !able
+    ? (S.lateId !== null ? 'end-light' : null)
+    : lateDecision({
+      hasLate: S.lateId !== null,
+      hasHeavy: S.mine.some(c => (c.kind === 'fg' || c.kind === 'bg') && c.late !== true),
+      lightCount: S.light.length,
+      intervals: keeperIntervals(S.keeperHistory, cores),
+      cores, at, cooldownUntil: S.lateCooldownUntil,
+    })
+  if (d === 'start') {
+    const c: Claim = { ...newClaim('fg', LATE_PHRASE, null, at, at + FG_SLACK_MS), late: true }
+    S.mine = [...S.mine, c]
+    S.lateId = c.id
+    logLine($, `PACE late start: ${S.light.length} light call(s) and 2+ cores' worth for 60 s`)
+  } else if (d !== null) {
+    S.mine = S.mine.filter(c => c.id !== S.lateId)
+    S.lateId = null
+    S.light = S.light.filter(l => !l.adopted)
+    if (d === 'end-low') S.lateCooldownUntil = at + LATE_COOLDOWN_MS
+    logLine($, `PACE late end ${d.slice(4)}`)
+  }
+}
+
 async function paceTick($: Engine, at: number) {
   if (!S.pacing || S.record === null || at < S.readyAt) return
   await enqueue(async () => {
@@ -1254,8 +1458,10 @@ async function paceTick($: Engine, at: number) {
     const os = osName()
     // Foreground: a call still in flight here is renewed; one this incarnation does not track is unknown after its
     // deadline (adopted after a reload, or its hook lost): it becomes a background claim of unknown liveness.
+    await lateStep($, at)
     S.mine = S.mine.map(c => {
-      if (c.kind !== 'fg') return c
+      // 0.5 (F3b, r4 #2): a late claim is never turned into a background hold; lateStep renews or removes it.
+      if (c.kind !== 'fg' || c.late === true) return c
       if (S.inFlight.has(c.id)) return { ...c, deadline: Math.max(c.deadline, at + FG_SLACK_MS) }
       return at > c.deadline ? { ...c, kind: 'bg', convertedAt: c.deadline, keys: [], deadline: 0, unknownSince: c.deadline } : c
     })
@@ -1291,22 +1497,29 @@ async function paceTick($: Engine, at: number) {
     // An offer left `sending` by an older incarnation may already have started a turn: never submitted again (Q6).
     for (const c of S.mine.filter(x => x.kind === 'wait' && x.offer === 'sending' && !S.sendingNow.has(x.id))) {
       S.mine = S.mine.map(x => (x.id === c.id ? { ...x, offer: 'sent' } : x))
-      await appendFree($, [c.phrase])
+      await appendFree($, [c])
     }
     const mineWaiting = S.mine.filter(c => c.kind === 'wait' && c.offerAt == null && c.notifiedAt == null)
-    // Refused for memory (C6): nothing is offered until commit is 5 points under the limit.
+    // The /pace line "offers held" (C6); the offers themselves follow offerable() below.
     if (S.commitHeld && isCommitClear(await memNow($, at), S.commitLimit)) S.commitHeld = false
-    if (mineWaiting.length > 0 && !S.commitHeld) {
+    if (mineWaiting.length > 0) {
       const files = await seenFiles($, at)
       const check = await keyCheck($, at)
       const used = holders(files, S.record!.sessionId, at, S.pace, check, os).reduce((s, h) => s + h.weight, 0)
       const queue = waiters(files, at, 'offer')
       const free = S.pace.heavySlots - used
-      const offered = queue.slice(0, Math.max(0, free)).filter(w => w.sessionId === S.record!.sessionId).map(w => w.claim)
+      // 0.5 (B1): an offer only when every limit admit applies would pass now, the one that refused the waiter with
+      // 5 points to spare; offering on a free slot alone woke sessions for a refusal (field reports 11-30).
+      const cpu = (await cpuNow($, at)).cpu
+      const commit = await memNow($, at)
+      const canOffer = (c: Claim) => offerable(whyOf(c), cpu, commit, { pacingCpu: S.pace.pacingCpu, commitLimit: S.commitLimit })
+      const ids = new Set(mineWaiting.map(c => c.id))
+      const offered = queue.slice(0, Math.max(0, free)).filter(w => w.sessionId === S.record!.sessionId && ids.has(w.claim.id))
+        .map(w => mineWaiting.find(c => c.id === w.claim.id)!).filter(canOffer)
       // 0.4: with spare CPU, this session's first waiter is offered a turn although the slots are full.
-      if (offered.length === 0) {
-        const cpu = (await cpuNow($, at)).cpu
-        if (cpu !== null && cpu < (S.pace.headroomCpu ?? 0)) offered.push(mineWaiting[0]!)
+      if (offered.length === 0 && cpu !== null && cpu < (S.pace.headroomCpu ?? 0)) {
+        const first = mineWaiting.find(canOffer)
+        if (first !== undefined) offered.push(first)
       }
       if (offered.length > 0) await offerSlot($, offered, at)
     }
@@ -1333,12 +1546,14 @@ async function paceReport($: Engine, at: number): Promise<string> {
   const cpu = S.cpuCache
   const stuck = isStandstill(hs, queue, files, at)
   const ghost = hs.find(h => h.claim !== null && isGhost(h.claim))
+  // 0.5 (F4): each holder session's last load, from its record.
+  const loads = new Map((await readSlots($, at)).filter(s => !isSlotEnded(s, at)).map(s => [s.sessionId, s.load] as const))
   const lines = [
     `Pacing: ${S.isPaceOff ? 'OFF for this session (/pace on)' : 'on'} · ${S.pace.heavySlots} heavy command${S.pace.heavySlots > 1 ? 's' : ''} at a time · CPU limit ${S.pace.pacingCpu}% · more run alongside while CPU < ${S.pace.headroomCpu ?? 0}% · no wait over ${Math.round((S.pace.maxWaitMs ?? 0) / 60_000)} min · holds over ${Math.round((S.pace.longHoldMs ?? 0) / 60_000)} min take no slot${S.allowUntil >= at ? ' · next heavy command allowed (/pace allow)' : ''}`,
     `CPU: ${cpu ? `${pct(cpu.cpu)} (${cpu.source}, ${minutes(at - cpu.at)} ago)` : 'not read yet'}${S.bgCost ? ` · background check ${(S.bgCost.wallMs / 1000).toFixed(1)} s` : ''}`,
-    `Memory (commit, RAM + page file): ${S.memCache?.pct != null ? `${pct(S.memCache.pct)} (${S.memCache.source}, ${minutes(at - S.memCache.at)} ago)` : 'not read yet'} · limit ${S.commitLimit}% · warning ${S.commitWarn}%${S.commitHeld ? ' · offers held until it falls 5 points under the limit' : ''}${S.nodeCapMB > 0 ? ` · Node cap ${S.nodeCapMB} MB` : ''}`,
+    `Memory (commit, RAM + page file): ${S.memCache?.pct != null ? `${pct(S.memCache.pct)} (${S.memCache.source}, ${minutes(at - S.memCache.at)} ago)` : 'not read yet'} · limit ${S.commitLimit}% · warning ${S.commitWarn}%${S.commitHeld ? ' · commands refused for memory are offered again only 5 points under the limit' : ''}${S.nodeCapMB > 0 ? ` · Node cap ${S.nodeCapMB} MB` : ''}`,
     hs.length === 0 ? 'Heavy slot: free' : 'Heavy slot:',
-    ...hs.map(h => `  ${h.claim ? h.claim.id.slice(-6).padEnd(7) : '       '}${holderText(h, at)}${h.claim?.unknownSince != null ? ' (not known whether it still runs)' : ''}${h.long ? ' (long-running: takes no slot)' : ''}`),
+    ...hs.map(h => `  ${h.claim ? h.claim.id.slice(-6).padEnd(7) : '       '}${holderText(h, at)}${h.claim?.unknownSince != null ? ' (not known whether it still runs)' : ''}${h.long ? ' (long-running: takes no slot)' : ''}${h.claim ? holderLoadText(loads.get(h.sessionId), at) : ''}`),
     ...(queue.length > 0 ? ['Waiting:', ...queue.map(w => `  ${w.project}: ${w.claim.phrase}, since ${minutesSince(at, w.claim.since ?? w.claim.claimAt)} min${w.claim.notifiedAt || w.claim.offerAt ? ' (offered the slot)' : ''}`)] : []),
     stuck && ghost?.claim
       ? `⚠ Possible standstill: the only hold is ${ghost.claim.phrase}, not known to still run, and every waiting session is idle. If it has ended, type /pace release ${ghost.claim.id.slice(-6)} (works from any session).`
@@ -1422,6 +1637,8 @@ async function loadReport($: Engine) {
       ? `Outside these sessions: CPU ${pct(outside)} (other programs${approx ? ', and short-lived work of sessions marked ≈' : ''})`
       : isCurrent ? '' : 'Outside these sessions: known once every session has read the latest check (within a minute).',
     approx ? '≈ = sampled processes only: work that started and ended between checks is not in that session’s figure.' : '',
+    // 0.5 (F1): who uses the CPU, by name.
+    (() => { const bd = cpuBreakdown(snap, slots, at); return bd ? `Who uses the CPU. ${breakdownText(bd, at)}` : '' })(),
     // 0.4: why the figures look small, and why Task Manager reads higher.
     `CPU shares are of all ${snap.cores} logical processors, averaged over the check: one busy core is ${pct(100 / snap.cores)}.${S.isWindows ? ' Task Manager shows “Processor Utility”, which adds turbo speed and reads higher than this figure (time busy).' : ''}`,
     keeper,
@@ -1760,6 +1977,7 @@ export const register: Register = (on, options) => {
   }
   S.resumeWhenFree = options.resumeWhenFree !== false
   S.heavyList = parseHeavyList(typeof options.heavyCommands === 'string' && options.heavyCommands.trim() ? options.heavyCommands : DEFAULT_HEAVY)
+  S.catchScripts = options.catchScripts !== false
   // 0.3: memory guard (C6–C8) and the crash log (C1).
   S.commitLimit = Math.min(95, Math.max(50, Math.round(Number(options.pacingCommit ?? 80) || 80)))
   S.commitWarn = Math.min(99, Math.max(60, S.commitLimit, Math.round(Number(options.commitWarn ?? 90) || 90)))
@@ -1882,8 +2100,16 @@ export const register: Register = (on, options) => {
       }
     }
     if (!S.pacing || S.isPaceOff || S.record === null) return logged(e)
-    const phrase = heavyPhrase(command, shell, S.heavyList)
-    if (phrase === null) return logged(e)
+    let phrase = heavyPhrase(command, shell, S.heavyList)
+    // 0.5 (F3a): heavy work inside a script the command runs. A failure to look is not heavy.
+    if (phrase === null && S.catchScripts) {
+      const found = await scriptPhrase($, command, shell).catch(() => null)
+      if (found !== null) {
+        phrase = found.phrase
+        logLine($, `PACE script ${found.script}: ${found.phrase}`)
+      }
+    }
+    if (phrase === null) return S.catchScripts && S.isWindows ? lightCall($, e, logged) : logged(e)
     const agent = typeof e.agentId === 'string' ? e.agentId : null
     const timeout = typeof input.timeout === 'number' && input.timeout > 0 ? input.timeout : FG_DEFAULT_TIMEOUT_MS
     // A failure before the command runs refuses it, as a storage failure does (O3; code review r1 #2): heavy work
@@ -1895,6 +2121,14 @@ export const register: Register = (on, options) => {
     // 0.4: let Claude know why it ran past full slots (spare CPU or its wait cap). Never delays the command.
     if (got.note !== undefined && S.tellClaude) {
       void $.session.append({ message: { type: 'user', content: [{ type: 'text', text: got.note }] } }).catch(() => undefined)
+    }
+    // 0.5 (F4): a test runner with no worker cap on a computer shared by other sessions: one hint per phrase.
+    if (S.tellClaude && !S.hinted.has(phrase)) {
+      const hint = workerHint(command, shell, phrase, S.cores)
+      if (hint !== null) {
+        S.hinted.add(phrase)
+        void $.session.append({ message: { type: 'user', content: [{ type: 'text', text: hint }] } }).catch(() => undefined)
+      }
     }
     // 0.3 (C8): an opt-in heap cap for heavy Node commands.
     const capped = S.nodeCapMB > 0 ? capCommand(command, shell, phrase, S.nodeCapMB) : null
@@ -1961,7 +2195,12 @@ export const register: Register = (on, options) => {
 
   // A background task's notification: the claims of the tasks it reports finished end (D3).
   on('prompt.submit', async ($, e, next) => {
-    if (e.origin?.kind === 'task-notification' && S.pacing) releaseTasks($, finishedTasks(e.text))
+    if (e.origin?.kind === 'task-notification' && S.pacing) {
+      const done = finishedTasks(e.text)
+      const over = lightOverByNotice(S.light, done)
+      if (over.length > 0) S.light = S.light.filter(l => !over.includes(l.id))
+      releaseTasks($, done)
+    }
     // PROMPT is a marker only; its first 80 characters with detail "full" (R6).
     const kind = e.origin?.kind ?? 'user'
     logLine($, `PROMPT ${kind}${C.detail === 'full' && typeof e.text === 'string' ? ` ${clip(e.text, 80)}` : ''}`)
