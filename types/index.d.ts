@@ -147,6 +147,11 @@ export type Claim = {
   whyPct?: number
   /** fg (0.5, F3b): a late claim, found by the session's CPU while a light command ran. */
   late?: boolean
+  /**
+   * bg (0.5.1, R1): pid@created of this task's own processes: its shell (the one direct child of the session root
+   * running this command) and that shell's descendants, sticky. Absent when the shell could not be told apart.
+   */
+  taskKeys?: string[]
 }
 
 /** `heavy/slot-NN.json`: every claim of the session holding slot NN; `gen` rises on each takeover. */

@@ -568,6 +568,7 @@ function asClaim(v: unknown, at: number): Claim | null {
   if (c.why !== undefined && c.why !== 'slot' && c.why !== 'queue' && c.why !== 'cpu' && c.why !== 'mem') return null
   if (c.whyPct !== undefined && (typeof c.whyPct !== 'number' || !Number.isFinite(c.whyPct) || c.whyPct < 0 || c.whyPct > 100)) return null
   if (c.late !== undefined && typeof c.late !== 'boolean') return null
+  if (c.taskKeys !== undefined && (!Array.isArray(c.taskKeys) || c.taskKeys.length > 400 || !c.taskKeys.every(k => typeof k === 'string' && KEY.test(k)))) return null
   return c
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "chaos-guardian",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "See how much CPU and memory each Claude Code session takes, let heavy commands (tests, builds) take turns across sessions so the computer is not overloaded, keep a crash log so the next session knows where work stopped, and, with the opt-in guardian, close processes that ended sessions left behind.",
   "author": { "name": "SkillEra IO, LLC", "url": "https://skillera.io" },
   "license": "MIT",
@@ -82,6 +82,18 @@
       "type": "boolean",
       "title": "Catch heavy work in scripts",
       "description": "Look inside a script a command runs (bash x.sh, node x.cjs, python x.py, pwsh -File x.ps1) for the heavy commands above, and on Windows notice a session whose light command turns heavy while it runs. Reads the script file only; never runs anything.",
+      "default": true
+    },
+    "resumeAfterMemoryStop": {
+      "type": "boolean",
+      "title": "Resume after a memory stop",
+      "description": "When Claude Code stops a background command because the computer ran low on memory, start a turn in this session once memory is clear (2, 5, then 15 minutes on) so Claude runs it again with a worker cap, instead of waiting for you. Needs Resume when the slot is free.",
+      "default": true
+    },
+    "closeStrayTests": {
+      "type": "boolean",
+      "title": "Close stray test workers",
+      "description": "Windows: when a background command of this session is stopped, close the test-runner workers (Vitest, Jest, Playwright, Mocha, node --test) it left running with no Claude process above them. Only that command's own processes, checked again just before closing. Off: they are listed for Claude instead.",
       "default": true
     },
     "backgroundHoldMinutes": {

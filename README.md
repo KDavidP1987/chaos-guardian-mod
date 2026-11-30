@@ -139,9 +139,21 @@ limit), the first waiting session gets a toast, a row above the prompt and a not
 waited. If that session is idle and **Resume when the slot is free** is on, the note starts a turn so the work
 carries on. A command refused for CPU is offered again only once the CPU is 5 points under the limit.
 
-On a computer with 8 or more logical processors, Claude gets one hint per command when a test runner starts with
-no worker cap (`--maxWorkers`, `--workers`, a wide `pytest -n`): one run can otherwise take every core. The command
-is never changed.
+On a computer with 8 or more logical processors, a test runner started directly with no worker cap (`vitest`,
+`jest`, `playwright test`, a wide `pytest -n`) is refused once, before it runs, with the fix in that runner's own
+words (`--maxWorkers=K`, `--workers=K`, `-n K`, K = a quarter of the processors): one uncapped run can take every
+core and fill the memory. Run it again unchanged and it goes through. If the session goes idle without running it
+again, one prompt reminds Claude. A runner inside `npm test` or a script gets a hint instead. The command is never
+changed.
+
+**No session stalls on resources.** When Claude Code stops a background command because the computer ran low on
+memory, its note tells Claude not to start it again on its own, and the session would sit idle until you came
+back. With **Resume after a memory stop** (on), chaos-guardian adds a line telling Claude to carry on with other
+work, then starts a turn once committed memory is 5 points under the **Pacing memory limit** (no sooner than 2
+minutes after the stop, 5 after a second in the hour, 15 after that) so Claude runs it again with a worker cap
+(halved from the second stop). It never gives up: if memory can't be read, Claude is asked to check it and rerun
+only under the line; if memory stays high for 30 minutes, Claude tells you in one line what is waiting. A session
+stops only for your decisions, or when its work is done.
 
 - **Background runs keep the slot** until there is evidence they ended: the task notification, `GetTask` or
   `TaskStop`, the session's list of running tasks, the end of the sub-agent that started it, or its processes
@@ -168,9 +180,9 @@ is never changed.
   does not know means the file is not read; in JavaScript and Python only the first 200 calls are read, each up to
   4,000 characters, and a Python f-string, or a triple-quoted string that spans lines or contains its own quote mark, is not read as a
   command; only here-docs with a plain-word delimiter are understood (`<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`,
-  `<<\EOF`), and the body of any other here-doc is read as commands. **On Windows** a session whose light command keeps 2 or more cores
-  busy for a minute also takes a slot, as "heavy work found by CPU", until the command ends or its CPU falls under
-  one core for 2 minutes. You can still add a script's name to **Heavy commands**.
+  `<<\EOF`), and the body of any other here-doc is read as commands. **On Windows** a session whose light commands average 2 or more cores
+  over the last minute also takes a slot, as "heavy work found by CPU", until the commands that were running then
+  end or its CPU falls under one core for 2 minutes. You can still add a script's name to **Heavy commands**.
 
 ## Crash log
 
@@ -227,7 +239,15 @@ It closes **only** a process that meets every one of these, checked again a mome
 5. It has been left over for the whole grace period, seen in several measurements in a row.
 6. It is still the same process: same id, same start time, same program.
 
-Anything under a live session is closed only when you run `/guardian close <id>` in that session. It never runs
+**Stray test workers** (Windows, **Close stray test workers**, on) are the one other case. When a background
+command of this session is stopped (low memory, `TaskStop`), 30 seconds later chaos-guardian closes a process
+only if all of these hold: it was in that command's own shell tree (found by the command's text when it started:
+if two running commands could match, nothing is recorded), it runs a test runner's worker (a script under
+`node_modules/vitest`, `jest`, `jest-worker`, `tinypool`, `@playwright/test`, `playwright`, `mocha`, or
+`node --test`), no Claude process is above it, and it still has the same id and start time. Children first, never
+a tree. With the setting off they are listed for Claude instead.
+
+Anything else under a live session is closed only when you run `/guardian close <id>` in that session. It never runs
 as administrator, never closes a whole process tree at once, and never acts on files it can't fully trust: if
 anything it reads looks wrong, it does nothing. Every close is written to `~/.claude/chaos-guardian/journal.jsonl`.
 

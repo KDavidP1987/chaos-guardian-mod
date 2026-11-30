@@ -357,13 +357,34 @@ export function lateWindow(intervals: readonly CpuInterval[], at: number, spanMs
   return recent.length >= minIntervals && recent.reduce((s, v) => s + v.ms, 0) >= minCoverMs ? recent : null
 }
 
+/**
+ * 0.5.1 (R5): the CPU mean of the last `spanMs`, each interval clipped to the window and weighted by its clipped
+ * length; null unless at least `minIntervals` intervals overlap it and cover at least `minCoverMs` together.
+ */
+export function clippedMean(intervals: readonly CpuInterval[], at: number, spanMs: number, minIntervals: number, minCoverMs: number): number | null {
+  const from = at - spanMs
+  let n = 0
+  let cover = 0
+  let sum = 0
+  for (const v of intervals) {
+    const ov = Math.min(v.at, at) - Math.max(v.at - v.ms, from)
+    if (!(ov > 0)) continue
+    n++
+    cover += ov
+    sum += v.pct * ov
+  }
+  return n >= minIntervals && cover >= minCoverMs ? sum / cover : null
+}
+
 /** After a late claim ends on low CPU, no new one starts for this long. */
 export const LATE_COOLDOWN_MS = 5 * 60_000
 
 /**
  * 0.5 (F3b): whether the session's one late claim starts, ends, or nothing changes. Start: no fg/bg claim at all,
- * a light call running, and the last 60 s (≥ 3 intervals, ≥ 45 s) all at or over 2 cores' worth. End: no light
- * call, a heavy claim of its own, or the last 120 s (≥ 6 intervals, ≥ 90 s) all under 1 core's worth.
+ * a light call running, and the last 60 s (≥ 3 intervals, ≥ 45 s, clipped) averaging at or over 2 cores' worth
+ * (0.5.1 R5: the mean, not every interval). End: none of its light calls left (`lightCount`: 0.5.1 R4 counts only
+ * the calls running at its start), a heavy claim of its own, or the last 120 s (≥ 6 intervals, ≥ 90 s) all under
+ * 1 core's worth.
  */
 export function lateDecision(s: {
   hasLate: boolean; hasHeavy: boolean; lightCount: number; intervals: readonly CpuInterval[]; cores: number; at: number; cooldownUntil: number
@@ -376,8 +397,8 @@ export function lateDecision(s: {
     return w !== null && w.every(v => v.pct < 100 / s.cores) ? 'end-low' : null
   }
   if (s.hasHeavy || s.lightCount === 0 || s.at < s.cooldownUntil) return null
-  const w = lateWindow(s.intervals, s.at, 60_000, 3, 45_000)
-  return w !== null && w.every(v => v.pct >= 200 / s.cores) ? 'start' : null
+  const mean = clippedMean(s.intervals, s.at, 60_000, 3, 45_000)
+  return mean !== null && mean >= 200 / s.cores ? 'start' : null
 }
 
 // ── who uses the CPU (0.5, F1) ──────────────────────────────────────────────────────────────────────────────────

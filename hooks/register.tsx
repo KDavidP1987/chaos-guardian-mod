@@ -26,6 +26,12 @@ import {
   pruneNames, pushOut, pushRing, recoveryNote, render, slugOf, tagRuns, tailOf,
 } from './crashlog'
 import type { Alive, Header, Unit } from './crashlog'
+import {
+  CAUTIOUS_MAX, CAUTIOUS_REARM_MS, DIRECT_RUNNERS, STRAY_DELAY_MS, capRefusal, capRetryText, isMemoryStop, lateCallCount, memstopBackoffMs,
+  memstopCautiousText, memstopContext, memstopDecision, memstopHighText, memstopObserve, memstopResumeText, stopLabel,
+  filetimeOf, stoppedTasks, stopsInHour, strayLine, taskNeedles, workerCap,
+} from './resume'
+import type { MemStop, Stray } from './resume'
 
 type Engine = EngineInterface
 
@@ -104,6 +110,8 @@ const S = {
   lightN: 0,
   /** 0.5 (F3b): the id of the late claim this incarnation made; null when none. */
   lateId: null as string | null,
+  /** 0.5.1 (R4): the light calls running when the late claim started; null for an adopted claim (calls unknown). */
+  lateCalls: null as string[] | null,
   lateCooldownUntil: 0,
   /** 0.5 (F3a): what each script read held, by absolute path; valid while mtimeMs and size are the same. */
   scriptCache: new Map<string, { mtimeMs: number; size: number; phrase: string | null }>(),
@@ -157,6 +165,35 @@ const S = {
   sendingNow: new Set<string>(),
   /** Ghost claims of this session already reported to the person (Q3: an alert, never a release). */
   ghostAlerted: new Set<string>(),
+  // ── no stall on resources (0.5.1, R0–R3) ──
+  /** Setting "Close stray test workers" (R1); off lists them instead. */
+  closeStrayTests: true,
+  /** Setting "Resume after a memory stop" (R2). */
+  resumeAfterMem: true,
+  /** When this session's memory stops happened (the last hour's). */
+  memStopTimes: [] as number[],
+  /** R0: at most one pending wake per kind. Module state: a reload drops it. */
+  resume: { memstop: null as MemStop | null, cap: null as null | { phrase: string; k: number } },
+  /** R1: stray checks of stopped tasks, due 30 s after the stop. */
+  strayRuns: [] as { taskIds: string[]; keys: string[]; due: number; done: boolean; results: Stray[] }[],
+  /**
+   * R1 (code review r2 #1): background task ids whose claim conversion is still running, and those of them a stop
+   * was seen for meanwhile: such a task's own shell is never looked up or kept (it may be gone, and another shell
+   * with the same text could be found instead), so nothing is closed for it.
+   */
+  converting: new Set<string>(),
+  stoppedConverting: new Set<string>(),
+  /** R1: the command text of each heavy call in flight, by claim id, to find its own shell (memory only, never saved). */
+  callCmds: new Map<string, string>(),
+  /** R3: phrases already refused once for a missing worker cap. */
+  capAsked: new Set<string>(),
+  resumeBusy: false,
+  /**
+   * 0.5.1 (code review r2 #2): when a wake prompt (a free-slot offer or a resource wake) was handed to the engine and
+   * its turn has not started yet. No other wake is sent meanwhile; cleared when a main-loop turn starts or the
+   * submit is rejected, and spent after WAKE_FLIGHT_MS.
+   */
+  wakeAt: null as number | null,
 }
 
 const pad = (n: number) => String(n).padStart(2, '0')
@@ -617,6 +654,9 @@ async function tick($: Engine) {
     await paceTick($, at)
     // 0.3 (C5, C7): the commit reading for the band and the crash log, and the early warning.
     await commitWarning($, at).catch(() => undefined)
+    // 0.5.1 (R1, R0): left-over test workers of stopped tasks, then any pending wake of an idle session.
+    await strayStep($, at).catch(() => undefined)
+    await resumeStep($).catch(() => undefined)
   } finally {
     S.isBusy = false
   }
@@ -683,6 +723,7 @@ async function seenFiles($: Engine, at: number): Promise<SeenFile[]> {
 
 /** The main loop entered or left a turn (0.3, C13 K1): recorded and written at once, not at the next tick. */
 async function setBusy($: Engine, busy: boolean) {
+  if (busy) S.wakeAt = null
   if (S.record === null || S.record.busy === busy) return
   S.record = { ...S.record, busy, busyAt: await $.clock.now() }
   await writeSlot($).catch(() => undefined)
@@ -1103,9 +1144,10 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
 }
 
 /** Reads the process table for background checks: a fresh shared snapshot (< 60 s), else one cheap listing. */
-async function procTable($: Engine, at: number): Promise<Proc[] | null> {
+async function procTable($: Engine, at: number, notBefore = 0): Promise<Proc[] | null> {
   const snap = await readSnapshot($, at)
-  if (snap !== null && at - snap.at < 60_000) return snap.procs
+  // 0.5.1: a snapshot taken before the call started cannot hold its processes (a converted claim kept no keys).
+  if (snap !== null && at - snap.at < 60_000 && snap.at >= notBefore) return snap.procs
   const t0 = await $.clock.now()
   const got = await runSampler($, S.isWindows ? 'procs-windows.ps1' : 'macos.sh')
   S.bgCost = { wallMs: (await $.clock.now()) - t0, at }
@@ -1176,6 +1218,22 @@ function stopListed($: Engine, tasks: StopTask[] | undefined, stopAt: number) {
 function finishCall($: Engine, id: string, inc: string, taskId: string | null, endsWithAgent = false) {
   void (async () => {
     S.inFlight.delete(id)
+    const command = S.callCmds.get(id) ?? ''
+    S.callCmds.delete(id)
+    if (taskId !== null) S.converting.add(taskId)
+    try {
+      await convertCall($, id, inc, taskId, endsWithAgent, command)
+    } finally {
+      if (taskId !== null) {
+        S.converting.delete(taskId)
+        S.stoppedConverting.delete(taskId)
+      }
+    }
+  })().catch(() => undefined)
+}
+
+async function convertCall($: Engine, id: string, inc: string, taskId: string | null, endsWithAgent: boolean, command: string) {
+  {
     const at = await $.clock.now()
     if ((await read($, writerAtom)) !== inc) {
       // An older incarnation may not write (N1): the current writer applies this.
@@ -1193,16 +1251,22 @@ function finishCall($: Engine, id: string, inc: string, taskId: string | null, e
         if (endsWithAgent && c.agent !== null && (await endedAgents($)).has(c.agent)) {
           S.mine = S.mine.filter(x => x.id !== id)
         } else {
-          const procs = S.root !== null ? await procTable($, at) : null
+          const procs = S.root !== null ? await procTable($, at, c.claimAt) : null
           const keys = procs !== null && S.root !== null ? newDescendants(procs, S.root, c.claimAt) : []
+          // Looked up only while no stop has been seen, bounded by the call's return (`at`), and dropped if a stop
+          // came during the lookup (code review r2 #1).
+          const found = S.stoppedConverting.has(taskId) ? [] : await taskShellKeys($, command, c.claimAt, at)
+          const taskKeys = S.stoppedConverting.has(taskId) ? [] : found
+          if (found.length > 0 && taskKeys.length === 0) logLine($, `PACE ${taskId}: stopped while its processes were being found; none recorded`)
           const bg: Claim = { ...c, kind: 'bg', taskId: /^[A-Za-z0-9_-]{1,64}$/.test(taskId) ? taskId : undefined, convertedAt: at, keys, deadline: 0,
+            ...(taskKeys.length > 0 ? { taskKeys } : {}),
             seenAliveAt: keys.length > 0 ? at : null, unknownSince: keys.length > 0 ? null : at, ...(endsWithAgent && c.agent !== null ? { endsWithAgent: true } : {}) }
           S.mine = S.mine.map(x => (x.id === id ? bg : x))
         }
       }
       await save($)
     })
-  })().catch(() => undefined)
+  }
 }
 
 /** Releases this session's background claims whose task the engine reports finished (D3, E4). */
@@ -1318,12 +1382,15 @@ async function offerSlot($: Engine, offered: Claim[], at: number) {
  * The main loop went idle (C13 K2): a `quiet` offer it has not acted on, still within OFFER_MS, becomes a wake-up,
  * since its note waits for a request that an ended turn never makes.
  */
+const WAKE_FLIGHT_MS = 2 * 60_000
+const wakeInFlight = (at: number) => S.wakeAt !== null && at - S.wakeAt < WAKE_FLIGHT_MS
+
 function wakeIfOffered($: Engine) {
   if (!S.pacing || !S.resumeWhenFree || !S.isInteractive) return
   void enqueue(async () => {
     const at = await $.clock.now()
     const c = S.mine.find(x => x.kind === 'wait' && x.agent === null && x.offer === 'quiet' && x.offerAt != null && at - x.offerAt <= OFFER_MS)
-    if (c === undefined || S.record?.busy !== false) return
+    if (c === undefined || S.record?.busy !== false || wakeInFlight(at)) return
     S.mine = S.mine.map(x => (x.id === c.id ? { ...x, offer: 'sending' } : x))
     await submitWake($, c, at)
   }).catch(() => undefined)
@@ -1347,11 +1414,15 @@ async function submitWake($: Engine, wake: Claim, at: number) {
   // A rejected submit is no wake-up: the offer turns quiet and the note is appended instead (code review r1 #3).
   // A reload meanwhile hands the record to the new incarnation, which settles `sending` itself (code review r2 #1).
   const inc = S.inc
+  S.wakeAt = at
   void $.prompt
     .submit({ text })
     .then(
       () => true,
-      () => false,
+      () => {
+        if (S.wakeAt === at) S.wakeAt = null
+        return false
+      },
     )
     .then(isSent =>
       enqueue(async () => {
@@ -1382,6 +1453,7 @@ async function lateStep($: Engine, at: number) {
     const adopted = S.mine.find(c => c.late === true)
     if (adopted !== undefined) {
       S.lateId = adopted.id
+      S.lateCalls = null
       S.light = [...S.light, { id: `adopted-${adopted.id}`, at, agent: null, adopted: true }]
       logLine($, `PACE late adopted ${adopted.id.slice(-6)}`)
     }
@@ -1397,12 +1469,15 @@ async function lateStep($: Engine, at: number) {
   const cores = S.cores
   // Just after a reload the keeper and the processor count may not be back yet: an adopted claim waits 2 min for them.
   if ((!able || !(cores > 0)) && S.light.some(l => l.adopted && at - l.at < 120_000)) return
+  // 0.5.1 (R4): a late claim of this incarnation ends when the calls running at its start have ended, whatever
+  // later light calls (a sub-agent's Playwright, a tsc) still run; an adopted one keeps counting every light call.
+  const own = S.lateId !== null ? lateCallCount(S.lateCalls, S.light) : S.light.length
   const d = !able
     ? (S.lateId !== null ? 'end-light' : null)
     : lateDecision({
       hasLate: S.lateId !== null,
       hasHeavy: S.mine.some(c => (c.kind === 'fg' || c.kind === 'bg') && c.late !== true),
-      lightCount: S.light.length,
+      lightCount: own,
       intervals: keeperIntervals(S.keeperHistory, cores),
       cores, at, cooldownUntil: S.lateCooldownUntil,
     })
@@ -1410,13 +1485,173 @@ async function lateStep($: Engine, at: number) {
     const c: Claim = { ...newClaim('fg', LATE_PHRASE, null, at, at + FG_SLACK_MS), late: true }
     S.mine = [...S.mine, c]
     S.lateId = c.id
-    logLine($, `PACE late start: ${S.light.length} light call(s) and 2+ cores' worth for 60 s`)
+    S.lateCalls = S.light.filter(l => !l.adopted).map(l => l.id)
+    logLine($, `PACE late start: ${S.light.length} light call(s) and 2+ cores' worth on average for 60 s`)
   } else if (d !== null) {
     S.mine = S.mine.filter(c => c.id !== S.lateId)
     S.lateId = null
+    S.lateCalls = null
     S.light = S.light.filter(l => !l.adopted)
     if (d === 'end-low') S.lateCooldownUntil = at + LATE_COOLDOWN_MS
     logLine($, `PACE late end ${d.slice(4)}`)
+  }
+}
+
+// ── no stall on resources (0.5.1, PLAN.md › 0.5.1 R0–R3) ───────────────────────────────────────────────────────
+
+/**
+ * R1: background tasks of this session ended by a stop (killed or stopped). Their heavy claims' recorded processes
+ * are copied now, before the release drops the claims, and checked for left-over test workers 30 s later
+ * (Windows; a claim with no recorded processes gives nothing to check).
+ */
+function tasksStopped(taskIds: string[], at: number) {
+  for (const t of taskIds) if (S.converting.has(t)) S.stoppedConverting.add(t)
+  if (taskIds.length === 0 || !S.isWindows) return
+  // Only the task's own shell tree (taskKeys), never the session-wide `keys`: another background task's workers
+  // are descendants of the same Claude process (code review r1 #1).
+  const keys = S.mine.filter(c => c.kind === 'bg' && c.taskId !== undefined && taskIds.includes(c.taskId)).flatMap(c => c.taskKeys ?? [])
+  S.strayRuns = [...S.strayRuns.filter(r => !r.done || at - r.due < 60 * 60_000).slice(-7),
+    { taskIds, keys: [...new Set(keys)].slice(-400), due: at + STRAY_DELAY_MS, done: keys.length === 0, results: [] }]
+}
+
+/**
+ * R1: the processes of one background task: its own shell (the one direct child of this session's Claude process,
+ * started since the claim, whose command line carries the command's text) and that shell's descendants. [] when
+ * the shell cannot be told apart (none or several match) or anything fails: then nothing is ever closed for it.
+ */
+async function taskShellKeys($: Engine, command: string, claimAt: number, returnedAt: number): Promise<string[]> {
+  const needles = taskNeedles(command)
+  if (!S.isWindows || S.root === null || needles.length === 0) return []
+  try {
+    // The shell started between the claim and the call's return; one started later is another call's.
+    const stdin = JSON.stringify({ rootPid: S.root.pid, rootCreated: S.root.created, since: filetimeOf(claimAt - 2_000), until: filetimeOf(returnedAt + 1_000), needles })
+    const r = await $.process.run(argv('task-shell-windows.ps1'), { stdin, timeoutMs: SAMPLE_TIMEOUT_MS })
+    const out = JSON.parse(r.stdout.trim() || '{}') as { keys?: unknown }
+    return Array.isArray(out.keys) ? out.keys.filter((k): k is string => typeof k === 'string' && /^\d{1,10}@\d{1,24}$/.test(k)).slice(0, 400) : []
+  } catch {
+    return []
+  }
+}
+
+/** R1: the stray-check script, closing (or listing) the stopped task's left-over test workers. */
+async function strayCheck($: Engine, keys: string[]): Promise<Stray[]> {
+  try {
+    const r = await $.process.run(argv('stray-windows.ps1'), { stdin: JSON.stringify({ mode: S.closeStrayTests ? 'close' : 'list', keys }), timeoutMs: SAMPLE_TIMEOUT_MS })
+    const out = JSON.parse(r.stdout.trim() || '[]') as unknown
+    return Array.isArray(out)
+      ? out.filter((x): x is Stray => typeof x?.pid === 'number' && typeof x?.name === 'string' && typeof x?.mem === 'number' && typeof x?.result === 'string')
+      : []
+  } catch {
+    return []
+  }
+}
+
+/** R1: runs the stray checks that are due; their results go into the resume text, or into a note of their own. */
+async function strayStep($: Engine, at: number) {
+  for (const run of S.strayRuns.filter(r => !r.done && at >= r.due)) {
+    run.results = await strayCheck($, run.keys)
+    run.done = true
+    const hit = run.results.filter(s => s.result === 'closed' || s.result === 'found')
+    if (hit.length === 0) continue
+    logLine($, `STRAY ${run.taskIds.join(',')}: ${hit.map(s => `${s.name} ${s.pid} ${s.result}`).join(', ')}`)
+    await journal($, run.results.map(s => ({ at, action: 'close-stray', name: s.name, pid: s.pid, mem: s.mem, reason: `left by stopped task ${run.taskIds.join(',')}`, result: s.result })), true)
+    const line = strayLine(run.results, S.closeStrayTests)
+    if (S.closeStrayTests && line) $.ui.toast(line)
+    // A memory stop of these tasks names them in its resume text; any other stop gets the line as a note.
+    const toResume = S.resume.memstop !== null && S.resume.memstop.taskIds.some(id => run.taskIds.includes(id))
+    if (!toResume && line && S.tellClaude) {
+      void $.session.append({ message: { type: 'user', content: [{ type: 'text', text: line }] } }).catch(() => undefined)
+    }
+  }
+}
+
+/** R2: a notification of a memory stop: the pending wake, and the context block for Claude Code's own note. */
+async function memoryStopped(stops: { taskId: string; summary: string }[], at: number): Promise<string | null> {
+  if (stops.length === 0 || !S.resumeAfterMem || !S.resumeWhenFree || !S.isInteractive) return null
+  S.memStopTimes = [...S.memStopTimes.filter(t => at - t < 60 * 60_000), at]
+  const n = stopsInHour(S.memStopTimes, at)
+  const k = workerCap(S.cores, n)
+  const after = memstopBackoffMs(n)
+  const prev = S.resume.memstop
+  S.resume.memstop = {
+    labels: [...new Set([...(prev?.labels ?? []), ...stops.map(s => stopLabel(s.summary)).filter(Boolean)])].slice(-4),
+    taskIds: [...new Set([...(prev?.taskIds ?? []), ...stops.map(s => s.taskId)])].slice(-8),
+    stoppedAt: at, earliest: at + after, n, k, noReadingSince: null, highSince: null, cautious: 0, toldHigh: false,
+  }
+  return memstopContext(k, after)
+}
+
+/**
+ * R0: starts the turn for a pending wake (the main loop is idle). A rejected submit is no wake: `restore` puts the
+ * entry back (unless a newer one of that kind came meanwhile), retried a minute on (code review r1 #2).
+ */
+function submitResume($: Engine, text: string, label: string, at: number, restore: () => void) {
+  logLine($, `RESUME ${label}`)
+  S.wakeAt = at
+  void $.prompt.submit({ text }).then(
+    () => {
+      $.ui.toast(`chaos-guardian: ${label}; resuming this session`)
+      void note($, `▶ ${label}: resumed`, at, 2 * 60_000).catch(() => undefined)
+    },
+    () => {
+      logLine($, `RESUME ${label}: submit rejected, kept for retry`)
+      if (S.wakeAt === at) S.wakeAt = null
+      restore()
+    },
+  )
+}
+
+/** R0: puts back a memory-stop wake whose submit was rejected, a minute on, unless a newer stop replaced it. */
+const restoreMem = (m: MemStop, at: number) => () => {
+  if (S.resume.memstop === null || S.resume.memstop.stoppedAt <= m.stoppedAt) S.resume.memstop = { ...m, earliest: at + 60_000 }
+}
+
+/**
+ * R0: the pending wakes, from every tick and from the main loop's turn end. A wake is submitted only to an idle main
+ * loop and only when no free-slot offer is being sent; a busy loop is reached by the `turn.complete` call. One
+ * submit per call; an entry is removed (or re-armed) before its prompt goes, so it is never sent twice.
+ */
+async function resumeStep($: Engine) {
+  if (!S.resumeWhenFree || !S.isInteractive || S.resumeBusy || S.record === null) return
+  if (S.resume.memstop === null && S.resume.cap === null) return
+  S.resumeBusy = true
+  try {
+    const at = await $.clock.now()
+    if (S.record?.busy !== false || S.mine.some(c => c.offer === 'sending') || wakeInFlight(at)) return
+    const m = S.resume.memstop
+    if (m !== null) {
+      const pending = S.strayRuns.some(r => !r.done && r.taskIds.some(id => m.taskIds.includes(id)))
+      const reading = at >= m.earliest && !pending ? await memNow($, at) : null
+      const seen = memstopObserve(m, at, reading, S.commitLimit)
+      S.resume.memstop = seen
+      const d = memstopDecision(seen, at, reading, S.commitLimit, pending)
+      if (d === 'clear') {
+        const strays = S.strayRuns.filter(r => r.taskIds.some(id => m.taskIds.includes(id))).flatMap(r => r.results)
+        S.resume.memstop = null
+        return submitResume($, memstopResumeText(seen, at, reading!, strayLine(strays, S.closeStrayTests)), 'memory is clear again', at, restoreMem(seen, at))
+      }
+      if (d === 'cautious') {
+        const last = seen.cautious + 1 >= CAUTIOUS_MAX
+        const next = { ...seen, cautious: seen.cautious + 1, earliest: at + CAUTIOUS_REARM_MS, noReadingSince: null }
+        S.resume.memstop = last ? null : next
+        if (last) $.ui.toast('chaos-guardian cannot read the computer\'s memory; a command stopped for low memory is still waiting')
+        // Rejected: the same wake again a minute on (its count not spent).
+        return submitResume($, memstopCautiousText(seen, S.commitLimit, S.isWindows, last), 'memory cannot be read', at, restoreMem(seen, at))
+      }
+      if (d === 'tell-high') {
+        S.resume.memstop = { ...seen, toldHigh: true }
+        return submitResume($, memstopHighText(seen, reading!), 'memory still high', at, restoreMem(seen, at))
+      }
+    }
+    const c = S.resume.cap
+    if (c !== null) {
+      S.resume.cap = null
+      return submitResume($, capRetryText(c.phrase, c.k), `${c.phrase} with a worker cap`, at, () => {
+        if (S.resume.cap === null) S.resume.cap = c
+      })
+    }
+  } finally {
+    S.resumeBusy = false
   }
 }
 
@@ -1976,6 +2211,8 @@ export const register: Register = (on, options) => {
     maxWaitMs: Math.min(60, Math.max(2, Number(options.maxWaitMinutes ?? 10) || 10)) * 60_000,
   }
   S.resumeWhenFree = options.resumeWhenFree !== false
+  S.closeStrayTests = options.closeStrayTests !== false
+  S.resumeAfterMem = options.resumeAfterMemoryStop !== false
   S.heavyList = parseHeavyList(typeof options.heavyCommands === 'string' && options.heavyCommands.trim() ? options.heavyCommands : DEFAULT_HEAVY)
   S.catchScripts = options.catchScripts !== false
   // 0.3: memory guard (C6–C8) and the crash log (C1).
@@ -2069,6 +2306,8 @@ export const register: Register = (on, options) => {
       const id = input.taskId ?? input.task_id ?? input.shell_id
       if (ran.deny === undefined && typeof id === 'string') {
         const isOver = e.tool === 'TaskStop' ? ran.isError !== true : isTaskOver(ran.result, ran.text)
+        // 0.5.1 (R1): a task Claude stopped may leave test workers too.
+        if (isOver && e.tool === 'TaskStop') tasksStopped([id], await $.clock.now())
         if (isOver) releaseTasks($, [id])
       }
       return ran
@@ -2111,12 +2350,28 @@ export const register: Register = (on, options) => {
     }
     if (phrase === null) return S.catchScripts && S.isWindows ? lightCall($, e, logged) : logged(e)
     const agent = typeof e.agentId === 'string' ? e.agentId : null
+    // 0.5.1 (R3): an uncapped test runner is refused once, before it runs, with the runner's own fix; the next call
+    // with that phrase goes through either way. No wait ticket, no quiet window; an idle main loop that never ran it
+    // again gets one prompt (R0).
+    if (S.tellClaude && DIRECT_RUNNERS.has(phrase) && !S.capAsked.has(phrase) && workerHint(command, shell, phrase, S.cores) !== null) {
+      S.capAsked.add(phrase)
+      S.hinted.add(phrase)
+      const k = workerCap(S.cores)
+      if (agent === null) S.resume.cap = { phrase, k }
+      logLine($, `PACE cap asked: ${phrase}`)
+      return { deny: capRefusal(phrase, k, S.cores) }
+    }
     const timeout = typeof input.timeout === 'number' && input.timeout > 0 ? input.timeout : FG_DEFAULT_TIMEOUT_MS
     // A failure before the command runs refuses it, as a storage failure does (O3; code review r1 #2): heavy work
     // never starts unrecorded. /pace off is the way out if pacing itself is broken.
     const got = await admit($, phrase, agent, timeout).catch(
       (): Admission => ({ deny: `chaos-guardian pacing: ${phrase} was not started: pacing failed to check the heavy slot. Carry on with other work and try again later; the user can type /pace allow or /pace off.` }),
     )
+    // 0.5.1 (R3): run again after the cap refusal. Admitted, it needs no wake; refused with a wait ticket, the pacing
+    // offer resumes it; refused with no ticket (a storage or check failure), the cap wake stays (code review r1 #3).
+    if (S.resume.cap?.phrase === phrase && (!('deny' in got) || S.mine.some(c => c.kind === 'wait' && c.phrase === phrase && c.agent === agent))) {
+      S.resume.cap = null
+    }
     if ('deny' in got) return { deny: got.deny }
     // 0.4: let Claude know why it ran past full slots (spare CPU or its wait cap). Never delays the command.
     if (got.note !== undefined && S.tellClaude) {
@@ -2137,6 +2392,7 @@ export const register: Register = (on, options) => {
     if (got.id === '') return logged(sent, capNote)
     const inc = S.inc
     S.inFlight.add(got.id)
+    if (S.isWindows) S.callCmds.set(got.id, command)
     let ran
     try {
       ran = await logged(sent, capNote)
@@ -2174,6 +2430,8 @@ export const register: Register = (on, options) => {
         logLine($, `TURN-END${e.isAborted ? ' aborted' : ''}`)
         await setBusy($, false)
         wakeIfOffered($)
+        // 0.5.1 (R0): a wake that came due while the turn ran goes now; after the offer, which it never overlaps.
+        void enqueue(async () => undefined).then(() => resumeStep($)).catch(() => undefined)
       } else if (S.pacing) agentEnded($, e.agentId)
     }
   })
@@ -2195,11 +2453,25 @@ export const register: Register = (on, options) => {
 
   // A background task's notification: the claims of the tasks it reports finished end (D3).
   on('prompt.submit', async ($, e, next) => {
-    if (e.origin?.kind === 'task-notification' && S.pacing) {
-      const done = finishedTasks(e.text)
-      const over = lightOverByNotice(S.light, done)
-      if (over.length > 0) S.light = S.light.filter(l => !over.includes(l.id))
-      releaseTasks($, done)
+    if (e.origin?.kind === 'task-notification') {
+      // 0.5.1 (R1, R2): a stop. Its processes are copied before the release below drops its claim; a memory stop
+      // adds one context block (Claude Code's own text is never changed) and a pending wake.
+      const stops = stoppedTasks(e.text)
+      if (stops.length > 0) {
+        const at = await $.clock.now()
+        tasksStopped(stops.map(s => s.taskId), at)
+        const block = await memoryStopped(stops.filter(s => isMemoryStop(s.summary)), at)
+        if (block !== null) {
+          logLine($, `MEMSTOP ${stops.map(s => s.taskId).join(',')}`)
+          e = { ...e, context: [...(e.context ?? []), block] }
+        }
+      }
+      if (S.pacing) {
+        const done = finishedTasks(e.text)
+        const over = lightOverByNotice(S.light, done)
+        if (over.length > 0) S.light = S.light.filter(l => !over.includes(l.id))
+        releaseTasks($, done)
+      }
     }
     // PROMPT is a marker only; its first 80 characters with detail "full" (R6).
     const kind = e.origin?.kind ?? 'user'

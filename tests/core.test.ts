@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import {
-  addToAverage, asSlot, breakdownText, cpuBreakdown, keeperIntervals, lateDecision, lateWindow, asSnapshot, averageCpu, bandText, decideLease, fileTimeToMs, findIdle, findOrphans, findRoot,
+  addToAverage, asSlot, breakdownText, clippedMean, cpuBreakdown, keeperIntervals, lateDecision, lateWindow, asSnapshot, averageCpu, bandText, decideLease, fileTimeToMs, findIdle, findOrphans, findRoot,
   isRateGap, keeperAt, keeperCpu, keyOf, loadOf, nextSnapshot, outsideSessions, parseCpuTime, parseKeeper, parseMac,
   parseProtected, parseWindows, sessionTree, shortId, sustained, treeOf, windowsCpu, withoutNested,
 } from '../hooks/core'
@@ -601,13 +601,29 @@ test('0.5 F3b keeper intervals and window: gaps over 45 s skipped; too little da
   expect(lateWindow(iv.slice(1), at, 60_000, 2, 45_000)).toBe(null)
 })
 
+test('0.5.1 R5 clipped mean: an interval straddling the window counts only its part inside; too little data is null', () => {
+  const s = 1_000
+  const iv = [{ at: T0 + 15 * s, ms: 15 * s, pct: 100 }, { at: T0 + 30 * s, ms: 15 * s, pct: 0 }, { at: T0 + 45 * s, ms: 15 * s, pct: 0 }, { at: T0 + 60 * s, ms: 15 * s, pct: 0 }]
+  // Window [7.5 s, 67.5 s]: the first interval counts 7.5 s of its 15; cover 52.5 s; mean 750 / 52.5.
+  near(clippedMean(iv, T0 + 67.5 * s, 60 * s, 3, 45 * s), (100 * 7.5) / 52.5)
+  // Unclipped it would be 25 %: clipping matters.
+  near(clippedMean(iv, T0 + 60 * s, 60 * s, 3, 45 * s), 25)
+  // Under 45 s covered, or under 3 intervals: no decision.
+  expect(clippedMean(iv, T0 + 100 * s, 60 * s, 3, 45 * s)).toBe(null)
+  expect(clippedMean(iv.slice(0, 2), T0 + 30 * s, 60 * s, 3, 0)).toBe(null)
+  // An interval ending after `at` counts only up to `at`.
+  near(clippedMean([{ at: T0 + 70 * s, ms: 70 * s, pct: 50 }, ...iv.slice(1)], T0 + 60 * s, 60 * s, 3, 45 * s), (50 * 60 + 0) / (60 + 45))
+})
+
 test('0.5 F3b late decision: start on 2 cores for 60 s with a light call; end on no light call, a heavy claim, or 120 s under 1 core', () => {
   const base = { hasLate: false, hasHeavy: false, lightCount: 1, cores: 24, cooldownUntil: 0 }
   const busy = keeperIntervals(keeperRun([9, 10, 12, 15]), 24)
   const at = T0 + 60_000
   expect(lateDecision({ ...base, intervals: busy, at })).toBe('start')
-  // One interval under 2 cores' worth (8.33 %): no start.
-  expect(lateDecision({ ...base, intervals: keeperIntervals(keeperRun([9, 8, 12, 15]), 24), at })).toBe(null)
+  // 0.5.1 (R5): one interval under 2 cores' worth (8.33 %) no longer blocks it; the mean (11 %) starts it.
+  expect(lateDecision({ ...base, intervals: keeperIntervals(keeperRun([9, 8, 12, 15]), 24), at })).toBe('start')
+  // A mean under 2 cores' worth (8 %, one interval at 14 %): no start.
+  expect(lateDecision({ ...base, intervals: keeperIntervals(keeperRun([5, 6, 7, 14]), 24), at })).toBe(null)
   expect(lateDecision({ ...base, lightCount: 0, intervals: busy, at })).toBe(null)
   expect(lateDecision({ ...base, hasHeavy: true, intervals: busy, at })).toBe(null)
   expect(lateDecision({ ...base, cooldownUntil: at + 1, intervals: busy, at })).toBe(null)

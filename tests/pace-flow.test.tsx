@@ -39,9 +39,21 @@ function engine(on: any, files: Map<string, string>, runs: string[], cpuNow: () 
     files.set(key(e.path), e.text)
     return { value: undefined }
   })
-  on('process.run', (_: unknown, e: { argv: string[] }) => {
+  on('process.run', (_: unknown, e: { argv: string[]; init?: { stdin?: string } }) => {
     const script = String(e.argv[e.argv.length - 1]).split('/').pop() ?? ''
     runs.push(script)
+    if (script === 'stray-windows.ps1') {
+      STRAY.inputs.push(String(e.init?.stdin ?? ''))
+      return { value: { exitCode: 0, stdout: STRAY.out, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    if (script === 'whoami-windows.ps1' && WHOAMI.out !== '') {
+      return { value: { exitCode: 0, stdout: WHOAMI.out, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    if (script === 'task-shell-windows.ps1') {
+      TASKSHELL.inputs.push(String(e.init?.stdin ?? ''))
+      const v = { value: { exitCode: 0, stdout: TASKSHELL.out, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+      return TASKSHELL.hold !== null ? TASKSHELL.hold.then(() => v) : v
+    }
     // The delete helper takes its file list as arguments: record every name.
     const rm = e.argv.findIndex(a => String(a).endsWith('rm-files.ps1'))
     if (rm >= 0) runs.push(...e.argv.slice(rm + 1, -1).map(a => String(a).split('/').pop() ?? ''))
@@ -50,10 +62,15 @@ function engine(on: any, files: Map<string, string>, runs: string[], cpuNow: () 
   })
   on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
   on('ui.toast', (_: unknown, e: unknown) => (onToast(e), { value: undefined }))
-  on('prompt.submit', (_: unknown, e: { text: string }) => {
+  on('prompt.submit', (_: unknown, e: { text: string; context?: readonly string[] }) => {
     if (SUBMIT.fails && e.text.includes('chaos-guardian pacing')) throw new Error('session closing')
+    if (SUBMIT.resumeFails > 0 && e.text.startsWith('chaos-guardian:')) {
+      SUBMIT.resumeFails--
+      throw new Error('session busy')
+    }
     SUBMITTED.push(e.text)
-    return { text: e.text }
+    CONTEXTS.push([...(e.context ?? [])])
+    return { text: e.text, context: e.context }
   })
   on('turn.start', (_: unknown, e: { turnId: string }) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
@@ -66,8 +83,25 @@ function engine(on: any, files: Map<string, string>, runs: string[], cpuNow: () 
 const READS: string[] = []
 /** Prompts that reached the engine (the 0.3 wake-up submits one); cleared by each test that reads it. */
 const SUBMITTED: string[] = []
+/** The context blocks each submitted prompt carried into the engine (0.5.1 R2), in step with SUBMITTED. */
+const CONTEXTS: string[][] = []
+/** What sampler/stray-windows.ps1 prints (0.5.1 R1), and the requests it was given. */
+const STRAY = { out: '[]', inputs: [] as string[] }
 /** Set by a test to make the engine reject the wake-up prompt. */
-const SUBMIT = { fails: false }
+const SUBMIT = { fails: false, resumeFails: 0 }
+/** What sampler/task-shell-windows.ps1 prints (0.5.1 R1, a task's own shell tree), and the requests it was given. */
+const TASKSHELL = { out: '{"keys":[]}', inputs: [] as string[], hold: null as null | Promise<void> }
+/** What sampler/whoami-windows.ps1 prints; '' = the default (no session root found). */
+const WHOAMI = { out: '' }
+const CLAUDE_EXE = '"C:\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"'
+/** A whoami reading where this session's Claude process is pid 100 and the sampler (900) its child. */
+const whoamiWithRoot = () => JSON.stringify({
+  v: 1, os: 'windows', self: 900, cores: 24, memTotal: 16 * 1024 ** 3, memFree: 8 * 1024 ** 3, cpuIdle: '0', cpuStamp: '0',
+  procs: [
+    [100, 50, 'claude.exe', ft(T0 - 60 * MIN), '0', 1, 1, 0, 0, CLAUDE_EXE],
+    [900, 100, 'powershell.exe', ft(T0), '0', 1, 1, 0, 0, null],
+  ],
+})
 /** What sampler/mem-now-windows.ps1 prints (0.3 memory guard); empty = the script failed (no reading). */
 const MEM = { now: '' }
 const memAt = (pct: number) => JSON.stringify({ v: 1, cBytes: String(pct * 1_000_000), cLimit: '100000000' })
@@ -1187,7 +1221,8 @@ test('0.5 F1: a CPU refusal names who uses the CPU (Claude sessions, outside pro
     ...otherSlot(T0), tree: ['4000@c4000'], load: { at: T0, cpu: 20, mem: 0, memPct: 0, ioRate: null, count: 1, source: 'job' },
   }))
   await start($, clock)
-  const r = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  // Capped, so 0.5.1's one-time worker-cap refusal (R3) does not come first.
+  const r = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run --maxWorkers=4' }))
   const deny = String((r as { deny?: string }).deny)
   expect(deny).toContain('CPU is at 95%')
   expect(deny).toContain('Claude sessions 20%; outside Claude: OneDrive.Sync.Service 30%, svchost 10%; 35% not attributed to a readable process')
@@ -1211,11 +1246,40 @@ test('0.5 F4: an admitted vitest with no worker cap on 24 processors gets one hi
   await step(clock, 35_000)
   await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run --maxWorkers=4' }))
   expect(JSON.stringify(session.appended())).not.toContain('logical processors')
+  // 0.5.1 (R3): the first uncapped run is refused once, before it runs, with the fix; the rerun unchanged goes
+  // through with no hint (the refusal was the hint), and so does a later one.
+  const first = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(String((first as { deny?: string }).deny)).toContain('Run it again now with `--maxWorkers=6` added')
+  expect(String((first as { deny?: string }).deny)).toContain('run it again unchanged and it goes through')
   await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
   await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run src' }))
   expect(ran).toEqual(['npx vitest run --maxWorkers=4', 'npx vitest run', 'npx vitest run src'])
-  const hints = JSON.stringify(session.appended()).split('add `--maxWorkers=6` to vitest').length - 1
-  expect(hints).toBe(1)
+  expect(JSON.stringify(session.appended())).not.toContain('add `--maxWorkers=6` to vitest')
+  // No quiet window and no wait ticket from it: the heavy file holds no wait claim.
+  const heavy = [...files.entries()].filter(([k]) => k.startsWith(`${BASE}/heavy/`)).map(([, v]) => v).join('')
+  expect(heavy).not.toContain('"kind":"wait"')
+})
+
+test('0.5.1 R3: playwright and pytest get their own cap in the refusal; a sub-agent is refused too', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs, () => cpuAt(30))
+  bash(on, ran)
+  files.set(`${BASE}/snapshot.json`, JSON.stringify({
+    v: 1, at: T0, os: 'windows', holder: 'other', intervalMs: 30_000, cores: 24, memTotal: 1, memUsed: 0, cpu: 30, cpuIdleRaw: null, cpuStampRaw: null,
+    procs: [], history: [], flags: {}, orphans: {}, alert: null, cost: { wallMs: 0 },
+  }))
+  await start($, clock)
+  await step(clock, 35_000)
+  const pw = await settle(clock, call($, { tool: 'Bash', command: 'npx playwright test' }))
+  expect(String((pw as { deny?: string }).deny)).toContain('`--workers=6`')
+  const py = await settle(clock, call($, { tool: 'Bash', command: 'python -m pytest -n auto' }))
+  expect(String((py as { deny?: string }).deny)).toContain('`-n 6`')
+  const sub = await settle(clock, call($, { tool: 'Bash', command: 'npx jest', agentId: 'agent-1' }))
+  expect(String((sub as { deny?: string }).deny)).toContain('`--maxWorkers=6`')
+  expect(ran).toEqual([])
 })
 
 test('0.5 F4: /pace shows a holder session\'s last load', ONE_SLOT, async ($, on) => {
@@ -1352,5 +1416,422 @@ test('0.4 wait cap and memory: at the warning line (90%) even a 10-minute waiter
     expect(ran).toEqual([])
   } finally {
     MEM.now = ''
+  }
+})
+
+// ── 0.5.1: no stall on resources (PLAN.md › 0.5.1) ────────────────────────────────────────────────────────────────
+
+/** Claude Code's notification that it stopped a background command for low memory (the real 11-30 wording). */
+const memStop = (id: string, label = 'Run main suites') => `<task-notification>\n<task-id>${id}</task-id>\n<status>killed</status>\n<summary>Background command "${label}" was stopped because the system is running low on memory</summary>\n<note>This is not a failure of the command. Do not start it again on your own, even if the work seems to need it: memory may still be short. Report what was stopped and why, and start it again only when asked.</note>\n</task-notification>`
+const notify = ($: any, text: string) => $.prompt.submit({ text, origin: { kind: 'task-notification' } } as any)
+const resumes = () => SUBMITTED.filter(t => t.startsWith('chaos-guardian:') && !t.includes('<task-notification>'))
+/** Moves the mocked clock in 5 s steps: for waits of many minutes (ticks are 30 s). */
+async function jump(clock: { advance(ms: number): Promise<void> }, ms: number) {
+  for (let t = 0; t < ms; t += 5_000) await clock.advance(5_000)
+}
+const snap24 = (files: Map<string, string>) => files.set(`${BASE}/snapshot.json`, JSON.stringify({
+  v: 1, at: T0, os: 'windows', holder: 'other', intervalMs: 30_000, cores: 24, memTotal: 1, memUsed: 0, cpu: 30, cpuIdleRaw: null, cpuStampRaw: null,
+  procs: [], history: [], flags: {}, orphans: {}, alert: null, cost: { wallMs: 0 },
+}))
+const idle = ($: any, id: string) => $.turn.complete({ reason: 'answer', turnId: id, answer: '', durationMs: 1, isAborted: false } as any)
+
+test('0.5.1 R2: a memory stop adds one context block (text unchanged), waits while memory is high, then resumes an idle session once', ONE_SLOT, async ($, on) => {
+  SUBMITTED.length = 0
+  CONTEXTS.length = 0
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs)
+  bash(on, [])
+  snap24(files)
+  MEM.now = memAt(88)
+  try {
+    await start($, clock)
+    await step(clock, 35_000)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await idle($, 't1')
+    const text = memStop('bm1', 'unit suites')
+    await notify($, text)
+    // Claude Code's text reaches the model unchanged, with one block added.
+    expect(SUBMITTED[SUBMITTED.length - 1]).toBe(text)
+    const ctx = CONTEXTS[CONTEXTS.length - 1]!
+    expect(ctx.length).toBe(1)
+    expect(ctx[0]).toContain('"Resume after a memory stop" setting on')
+    expect(ctx[0]).toContain('worker cap of 6')
+    // Memory high: no resume, however long.
+    await jump(clock, 6 * MIN)
+    expect(resumes()).toEqual([])
+    MEM.now = memAt(60)
+    await jump(clock, MIN)
+    expect(resumes().length).toBe(1)
+    expect(resumes()[0]).toContain('"unit suites" was stopped')
+    expect(resumes()[0]).toContain('Memory is clear now (commit 60 %)')
+    expect(resumes()[0]).toContain('worker cap of 6')
+    await jump(clock, 5 * MIN)
+    expect(resumes().length).toBe(1)
+  } finally {
+    MEM.now = ''
+  }
+})
+
+test('0.5.1 R2: memory clears while the session is busy: nothing during the turn, one resume when it ends', ONE_SLOT, async ($, on) => {
+  SUBMITTED.length = 0
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs)
+  bash(on, [])
+  snap24(files)
+  MEM.now = memAt(50)
+  try {
+    await start($, clock)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await notify($, memStop('bm2'))
+    await jump(clock, 10 * MIN)
+    expect(resumes()).toEqual([])
+    await idle($, 't1')
+    await step(clock, 3_000)
+    expect(resumes().length).toBe(1)
+    expect(resumes()[0]).toContain('Memory is clear now')
+  } finally {
+    MEM.now = ''
+  }
+})
+
+test('0.5.1 R0: a rejected resume prompt is kept and sent again a minute on (code review r1 #2)', ONE_SLOT, async ($, on) => {
+  SUBMITTED.length = 0
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs)
+  bash(on, [])
+  snap24(files)
+  MEM.now = memAt(50)
+  SUBMIT.resumeFails = 1
+  try {
+    await start($, clock)
+    await notify($, memStop('bmr'))
+    await jump(clock, 2 * MIN + 40_000)
+    expect(SUBMIT.resumeFails).toBe(0)
+    expect(resumes()).toEqual([])
+    await jump(clock, 90_000)
+    expect(resumes().length).toBe(1)
+    expect(resumes()[0]).toContain('Memory is clear now')
+    await jump(clock, 5 * MIN)
+    expect(resumes().length).toBe(1)
+  } finally {
+    MEM.now = ''
+    SUBMIT.resumeFails = 0
+  }
+})
+
+test('0.5.1 R3: a rerun refused by a storage failure (no wait ticket) keeps the cap wake (code review r1 #3)', ONE_SLOT, async ($, on) => {
+  SUBMITTED.length = 0
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  const broken = { on: false }
+  engine(on, files, runs, () => cpuAt(30), () => false, (p: string) => broken.on && p.includes('/heavy/'))
+  bash(on, ran)
+  snap24(files)
+  await start($, clock)
+  await step(clock, 35_000)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  broken.on = true
+  const r = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run --maxWorkers=6' }))
+  expect((r as { deny?: string }).deny).toBeDefined()
+  expect(ran).toEqual([])
+  broken.on = false
+  await idle($, 't1')
+  await step(clock, 3_000)
+  expect(resumes().length).toBe(1)
+  expect(resumes()[0]).toContain('vitest was not started earlier')
+})
+
+test('0.5.1 R2: no memory reading holds it, then a cautious wake 10 min on, re-armed 15 min later, at most 3', ONE_SLOT, async ($, on) => {
+  SUBMITTED.length = 0
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  const toasts: string[] = []
+  engine(on, files, runs, () => '', () => false, () => false, (e: unknown) => toasts.push(JSON.stringify(e)))
+  bash(on, [])
+  MEM.now = ''
+  await start($, clock)
+  await notify($, memStop('bm3'))
+  // Earliest 2 min, then 10 min without a reading.
+  await jump(clock, 11 * MIN)
+  expect(resumes()).toEqual([])
+  await jump(clock, 2 * MIN)
+  expect(resumes().length).toBe(1)
+  expect(resumes()[0]).toContain('cannot read the memory now')
+  expect(resumes()[0]).toContain('Only if it is under 75 %')
+  await jump(clock, 26 * MIN)
+  expect(resumes().length).toBe(2)
+  await jump(clock, 26 * MIN)
+  expect(resumes().length).toBe(3)
+  expect(resumes()[2]).toContain('tell the user')
+  expect(toasts.some(t => t.includes('cannot read'))).toBe(true)
+  await jump(clock, 30 * MIN)
+  expect(resumes().length).toBe(3)
+})
+
+test('0.5.1 R2: a 4th memory stop in an hour still resumes, 15 min on, with half the cap', ONE_SLOT, async ($, on) => {
+  SUBMITTED.length = 0
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs)
+  bash(on, [])
+  snap24(files)
+  MEM.now = memAt(50)
+  try {
+    await start($, clock)
+    await step(clock, 35_000)
+    for (const [i, wait] of [[1, 3], [2, 6], [3, 16]] as const) {
+      await notify($, memStop(`b4${i}`))
+      await jump(clock, wait * MIN)
+      expect(resumes().length).toBe(i)
+    }
+    await notify($, memStop('b44'))
+    await jump(clock, 14 * MIN)
+    expect(resumes().length).toBe(3)
+    await jump(clock, 2 * MIN)
+    expect(resumes().length).toBe(4)
+    expect(resumes()[3]).toContain('worker cap of 3')
+    expect(resumes()[3]).toContain('4th memory stop in an hour')
+  } finally {
+    MEM.now = ''
+  }
+})
+
+test('0.5.1 R2: with "Resume after a memory stop" off, no context and no wake', { options: { heavySlots: 1, headroomCpu: 0, resumeAfterMemoryStop: false } }, async ($, on) => {
+  SUBMITTED.length = 0
+  CONTEXTS.length = 0
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs)
+  bash(on, [])
+  MEM.now = memAt(50)
+  try {
+    await start($, clock)
+    await notify($, memStop('bm5'))
+    expect(CONTEXTS[CONTEXTS.length - 1]).toEqual([])
+    await jump(clock, 10 * MIN)
+    expect(resumes()).toEqual([])
+  } finally {
+    MEM.now = ''
+  }
+})
+
+test('0.5.1 R3: refused once for no cap, the turn runs past 10 min without a rerun: one cap prompt when it ends; a rerun clears it', ONE_SLOT, async ($, on) => {
+  SUBMITTED.length = 0
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs, () => cpuAt(30))
+  bash(on, ran)
+  snap24(files)
+  await start($, clock)
+  await step(clock, 35_000)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  const r = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(String((r as { deny?: string }).deny)).toContain('`--maxWorkers=6`')
+  await jump(clock, 11 * MIN)
+  expect(resumes()).toEqual([])
+  await idle($, 't1')
+  await step(clock, 3_000)
+  expect(resumes().length).toBe(1)
+  expect(resumes()[0]).toContain('vitest was not started earlier because it had no worker cap')
+  await jump(clock, 2 * MIN)
+  expect(resumes().length).toBe(1)
+  // Jest: refused, then run again (capped) before the turn ends: no prompt.
+  await $.turn.start({ text: 'go', turnId: 't2' })
+  await settle(clock, call($, { tool: 'Bash', command: 'npx jest' }))
+  await settle(clock, call($, { tool: 'Bash', command: 'npx jest --maxWorkers=6' }))
+  await idle($, 't2')
+  await step(clock, 3_000)
+  expect(resumes().length).toBe(1)
+  expect(ran).toEqual(['npx jest --maxWorkers=6'])
+})
+
+test('0.5.1 R1: a killed task\'s recorded processes are checked 30 s on; closed ones are named in the resume; a completed task is never checked', ONE_SLOT, async ($, on) => {
+  SUBMITTED.length = 0
+  STRAY.inputs.length = 0
+  STRAY.out = JSON.stringify([
+    { pid: 51, created: '1', name: 'node.exe', mem: 6 * 1024 ** 3, result: 'closed' },
+    { pid: 52, created: '2', name: 'node.exe', mem: 2 * 1024 ** 3, result: 'closed' },
+  ])
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  const toasts: string[] = []
+  engine(on, files, runs, () => '', () => false, () => false, (e: unknown) => toasts.push(JSON.stringify(e)))
+  bash(on, [])
+  snap24(files)
+  // taskKeys: the task's own shell tree; keys: everything the session started meanwhile (other tasks' too).
+  const bg = (id: string, taskId: string, taskKeys: string[] | undefined) =>
+    otherClaim({ id, inc: 'old', project: 'my-project', phrase: 'vitest', kind: 'bg', deadline: 0, taskId, convertedAt: T0 - MIN, keys: ['51@1', '50@0', '60@0', '70@0'], ...(taskKeys ? { taskKeys } : {}), seenAliveAt: T0, unknownSince: null })
+  files.set(`${BASE}/heavy/slot-00.json`, JSON.stringify(heavyOf('me-session', [bg('o-1', 'bk1', ['51@1', '50@0']), bg('o-2', 'bk2', ['60@0']), bg('o-3', 'bk3', undefined)])))
+  MEM.now = memAt(50)
+  try {
+    await start($, clock)
+    await step(clock, 3_000)
+    await notify($, '<task-notification>\n<task-id>bk2</task-id>\n<status>completed</status>\n</task-notification>')
+    await notify($, memStop('bk1', 'db suite'))
+    await step(clock, 20_000)
+    expect(STRAY.inputs).toEqual([])
+    await jump(clock, 45_000)
+    // Only the killed task's own processes, once.
+    expect(STRAY.inputs.map(s => JSON.parse(s))).toEqual([{ mode: 'close', keys: ['51@1', '50@0'] }])
+    expect(toasts.some(t => t.includes('closed 2 test worker processes'))).toBe(true)
+    await jump(clock, 2 * MIN)
+    expect(resumes().length).toBe(1)
+    expect(resumes()[0]).toContain('closed 2 test worker processes the stopped command left running, 8.0 GB in all')
+    // A killed task whose own shell was never told apart: its session-wide keys are never used; nothing to check,
+    // and the resume is not held.
+    await notify($, memStop('bk3'))
+    await jump(clock, 6 * MIN)
+    expect(STRAY.inputs.length).toBe(1)
+    expect(resumes().length).toBe(2)
+  } finally {
+    MEM.now = ''
+    STRAY.out = '[]'
+  }
+})
+
+test('0.5.1 R1: a background run records its own shell tree (bounded by the call\'s return); a later kill closes only that', ONE_SLOT, async ($, on) => {
+  SUBMITTED.length = 0
+  STRAY.inputs.length = 0
+  TASKSHELL.inputs.length = 0
+  TASKSHELL.out = '{"matches":1,"keys":["5@1","6@2"]}'
+  WHOAMI.out = whoamiWithRoot()
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs, () => cpuAt(30))
+  bash(on, [], 'bt1')
+  snap24(files)
+  MEM.now = memAt(50)
+  try {
+    await start($, clock)
+    await step(clock, 35_000)
+    await settle(clock, call($, { tool: 'Bash', command: 'cd "/w/app"; npx vitest run --maxWorkers=4', run_in_background: true } as any))
+    await step(clock, 3_000)
+    const req = JSON.parse(TASKSHELL.inputs[0]!) as { rootPid: number; since: string; until: string; needles: string[] }
+    expect(req.rootPid).toBe(100)
+    // '/w/app' is under 8 characters: too common to tell a shell apart by.
+    expect(req.needles).toEqual(['; npx vitest run --maxWorkers=4'])
+    expect(BigInt(req.until) > BigInt(req.since)).toBe(true)
+    // The command text is never saved: only the keys.
+    expect(JSON.stringify(mine(files))).not.toContain('npx vitest')
+    expect(mine(files)!.claims.map(c => [c.kind, c.taskKeys])).toEqual([['bg', ['5@1', '6@2']]])
+    await notify($, memStop('bt1'))
+    await jump(clock, 70_000)
+    expect(STRAY.inputs.map(s => JSON.parse(s).keys)).toEqual([['5@1', '6@2']])
+  } finally {
+    MEM.now = ''
+    WHOAMI.out = ''
+    TASKSHELL.out = '{"keys":[]}'
+  }
+})
+
+test('0.5.1 R1: a stop seen while the task\'s own shell is being looked up: nothing recorded, nothing closed (code review r2 #1)', ONE_SLOT, async ($, on) => {
+  STRAY.inputs.length = 0
+  TASKSHELL.inputs.length = 0
+  TASKSHELL.out = '{"matches":1,"keys":["5@1"]}'
+  let release = () => {}
+  TASKSHELL.hold = new Promise<void>(r => { release = r })
+  WHOAMI.out = whoamiWithRoot()
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  const heavyWrites: string[] = []
+  engine(on, files, runs, () => cpuAt(30), () => false, (p: string, text: string) => (p.includes('/heavy/') && heavyWrites.push(text), false))
+  bash(on, [], 'bt2')
+  snap24(files)
+  MEM.now = memAt(50)
+  try {
+    await start($, clock)
+    await step(clock, 35_000)
+    await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run --maxWorkers=4', run_in_background: true } as any))
+    await step(clock, 1_000)
+    expect(TASKSHELL.inputs.length).toBe(1)
+    await notify($, memStop('bt2'))
+    release()
+    await step(clock, 3_000)
+    await jump(clock, 60_000)
+    expect(STRAY.inputs).toEqual([])
+    // Never recorded, not even for the moment before the release drops the claim.
+    expect(heavyWrites.length).toBeGreaterThan(0)
+    expect(heavyWrites.some(t => t.includes('5@1'))).toBe(false)
+  } finally {
+    MEM.now = ''
+    WHOAMI.out = ''
+    TASKSHELL.out = '{"keys":[]}'
+    TASKSHELL.hold = null
+  }
+})
+
+test('0.5.1 R0: a resource wake and a free-slot offer are never both sent before the first one\'s turn starts (code review r2 #2)', ONE_SLOT, async ($, on) => {
+  SUBMITTED.length = 0
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs, () => cpuAt(30))
+  bash(on, ran)
+  snap24(files)
+  MEM.now = memAt(50)
+  try {
+    await start($, clock)
+    await step(clock, 35_000)
+    // A cap wake and a memory stop both pending at the turn's end.
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+    await notify($, memStop('bw1'))
+    await jump(clock, 3 * MIN)
+    await idle($, 't1')
+    await step(clock, 3_000)
+    expect(resumes().length).toBe(1)
+    // No turn has started: the other wake waits.
+    await jump(clock, 90_000)
+    expect(resumes().length).toBe(1)
+    // The first wake's turn runs and ends: the other one goes.
+    await $.turn.start({ text: 'x', turnId: 't2' })
+    await idle($, 't2')
+    await step(clock, 3_000)
+    expect(resumes().length).toBe(2)
+  } finally {
+    MEM.now = ''
+  }
+})
+
+test('0.5.1 R1: with "Close stray test workers" off they are listed, not closed, and named with how to end them', { options: { heavySlots: 1, headroomCpu: 0, closeStrayTests: false } }, async ($, on) => {
+  SUBMITTED.length = 0
+  STRAY.inputs.length = 0
+  STRAY.out = JSON.stringify([{ pid: 51, created: '1', name: 'node.exe', mem: 3 * 1024 ** 3, result: 'found' }])
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs)
+  bash(on, [])
+  files.set(`${BASE}/heavy/slot-00.json`, JSON.stringify(heavyOf('me-session', [otherClaim({ id: 'o-1', inc: 'old', project: 'my-project', phrase: 'vitest', kind: 'bg', deadline: 0, taskId: 'bk1', keys: ['51@1'], taskKeys: ['51@1'], seenAliveAt: T0, unknownSince: null })])))
+  MEM.now = memAt(50)
+  try {
+    await start($, clock)
+    await step(clock, 3_000)
+    await notify($, memStop('bk1'))
+    await jump(clock, 3 * MIN)
+    expect(JSON.parse(STRAY.inputs[0]!).mode).toBe('list')
+    expect(resumes()[0]).toContain('left 1 test worker process running')
+    expect(resumes()[0]).toContain('/guardian close <pid>')
+  } finally {
+    MEM.now = ''
+    STRAY.out = '[]'
   }
 })

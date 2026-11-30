@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.1 (2026-11-30)
+
+No session stalls on resources. **Restart every open Claude Code session after updating.**
+
+- **Fix: a session stayed idle for hours after a memory stop.** Claude Code stops a background command when memory
+  runs low and tells Claude not to start it again unless asked, so the session ended its turn and waited (one sat
+  from 03:30 until the user returned). With **Resume after a memory stop** (on), Claude is told to carry on with
+  other work, and a turn starts once commit is 5 points under the memory limit (2, 5, then 15 minutes after the
+  stop) to run it again with a worker cap. No reading: Claude checks memory itself; high for 30 minutes: Claude
+  tells you what waits. A wake whose prompt is rejected is kept and retried; only one wake is in flight at a time.
+- **Stray test workers are closed** (Windows, **Close stray test workers**, on). A stopped run had left Vitest
+  workers holding ~38 GB. 30 s after a stop, the workers in that command's own shell tree with no Claude process
+  above them are closed, each checked again (same id and start time) just before.
+- **The worker cap comes before the run.** An uncapped `vitest`, `jest`, `playwright test` or wide `pytest -n` is
+  refused once with the runner's own fix; running it again unchanged goes through.
+- **Heavy work found by CPU** now starts on the average of the last minute (2+ cores), not on single readings, and
+  ends when the commands running at its start end, not when a later one does.
+- Fix: a background run's processes were sometimes taken from a reading older than the call, recording none.
+
 ## 0.5.0 (2026-11-30)
 
 Offers that hold, refusals that explain, heavy work in scripts. **Restart every open Claude Code session after
