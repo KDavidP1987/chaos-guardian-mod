@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.5.2 (2026-12-01)
+
+Memory first. On 12-01 four sessions filled commit memory (RAM + page file) to 100 % and every session crashed:
+two heavy runs were never recognised as heavy, and spare CPU let more work start with memory already tight.
+**Restart every open Claude Code session after updating.**
+
+- **Package scripts are read.** `npm run db:mutants` (and `pnpm`, `yarn`, `bun` scripts) is checked against the
+  script's text in `package.json`, its `pre` script, nested `npm run` calls, and one level into a script file the
+  text runs. Script names with `mutants`, `mutation`, `stryker`, `e2e` or `bench` are heavy by name.
+- **Wrappers:** `timeout 900 npx next build`, `cross-env …` and `stdbuf …` run the rest of the line and are read
+  through. `command -v tsc` only looks a name up and is no longer paced.
+- **Package binaries by path:** `node node_modules/vitest/vitest.mjs run`, `node_modules/.bin/jest` and
+  `node_modules/typescript/bin/tsc` count as the program they are, in commands and inside scripts, including a
+  `spawn(process.execPath, args)` whose `args` array is declared earlier in the file.
+- **`node --test`** is on the default heavy list, wherever the flag sits among Node's options.
+- **Git Bash paths:** a `cd /c/dev/x` before a script run is read as `C:/dev/x`. A pipe after the `cd`'s own list
+  no longer hides the directory.
+- **Spare CPU is not spare memory.** A heavy command that runs past full slots on spare CPU now also needs a
+  known commit 15 points under the memory limit, and the session must hold less than half the slots.
+- **Refusals name the real slot holder**, never a long hold (15 min+) that takes no slot.
+- **The memory warning** names the three biggest processes with the session that owns each, and leaves out
+  processes the listing gave no size for (they showed as 0 KB). A session that is idle while its background runs
+  keep going is woken with the warning, so it can stop them.
+- **Exit 66 with no output** (or a Windows no-memory status) gets a note: a new process could not start because
+  memory is exhausted; do not retry or switch shells. Windows; at most every 2 minutes.
+
 ## 0.5.1 (2026-11-30)
 
 No session stalls on resources. **Restart every open Claude Code session after updating.**

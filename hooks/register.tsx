@@ -16,11 +16,15 @@ import {
   waiters, waits, bypass, bypassNote, defaultSlots, HEADROOM_CPU, LONG_HOLD_MS, MAX_WAIT_MS,
   LIGHT_BG_MAX_MS, lightExpired, lightOverByAgentEnd, lightOverByNotice, lightOverByStopList,
   clipPhrase, holderLoadText, offerable, offerLabel, RETRY_QUIET_MS, waitedBecause, whyOf, workerHint,
+  blameHolder, fairShare,
 } from './pacing'
-import type { Bypass, KeyCheck, LightCall, PaceConfig, SeenFile, Shell, StopTask, WaitWhy } from './pacing'
-import { heavyInScript, SCRIPT_MAX_BYTES, scriptPaths, scriptRuns } from './scripts'
+import type { Bypass, Holder, KeyCheck, LightCall, PaceConfig, SeenFile, Shell, StopTask, WaitWhy } from './pacing'
+import { heavyInPackage, heavyInScript, SCRIPT_MAX_BYTES, scriptPaths, scriptRuns } from './scripts'
 import type { ScriptKind } from './scripts'
-import { capCommand, isCommitClear, isCommitHigh, keeperCommit, parseMemNowMac, parseMemNowWindows, warnStep } from './memguard'
+import {
+  capCommand, exitCodeOf, isCommitClear, isCommitHigh, isSpawnFailure, keeperCommit, parseMemNowMac, parseMemNowWindows, spawnFailureText, topUsers,
+  warnStep,
+} from './memguard'
 import {
   LOG_NAME, OUT_LINES, SCAN_UNITS, clip, exitOf, isClean, isCrash, lineOf, mask, parseHeader, parseLog, parseLogName,
   pruneNames, pushOut, pushRing, recoveryNote, render, slugOf, tagRuns, tailOf,
@@ -115,6 +119,7 @@ const S = {
   lateCooldownUntil: 0,
   /** 0.5 (F3a): what each script read held, by absolute path; valid while mtimeMs and size are the same. */
   scriptCache: new Map<string, { mtimeMs: number; size: number; phrase: string | null }>(),
+  pkgCache: new Map<string, { mtimeMs: number; size: number; got: { phrase: string } | { bodies: string[] } | null }>(),
   /** This module incarnation's id: only the incarnation named in $.state `writer` writes the heavy file. */
   inc: '',
   claimN: 0,
@@ -173,7 +178,10 @@ const S = {
   /** When this session's memory stops happened (the last hour's). */
   memStopTimes: [] as number[],
   /** R0: at most one pending wake per kind. Module state: a reload drops it. */
-  resume: { memstop: null as MemStop | null, cap: null as null | { phrase: string; k: number } },
+  /** memwarn (0.5.2): the memory warning for an idle session whose background runs are still going. */
+  resume: { memstop: null as MemStop | null, cap: null as null | { phrase: string; k: number }, memwarn: null as null | { text: string } },
+  /** 0.5.2: when this session last told Claude about a spawn failure (one note per 2 minutes). */
+  spawnToldAt: 0,
   /** R1: stray checks of stopped tasks, due 30 s after the stop. */
   strayRuns: [] as { taskIds: string[]; keys: string[]; due: number; done: boolean; results: Stray[] }[],
   /**
@@ -220,6 +228,26 @@ async function scriptPhrase($: Engine, command: string, shell: Shell): Promise<{
   const cwd = await $.session.cwd()
   for (const run of runs.slice(0, 4)) {
     for (const path of scriptPaths(run, cwd, home)) {
+      if (run.kind === 'pkg') {
+        // 0.5.2: `npm run db:mutants` → package.json › scripts › db:mutants, and one level into a script file its
+        // text runs (`node scripts/policy-mutants.mjs`), relative to the package's folder.
+        const got = await packageFile($, path, run.name ?? '')
+        if (got === 'missing') continue
+        if (got === null) break
+        if ('phrase' in got) return { phrase: clipPhrase(`${got.phrase} (script)`), script: `package.json › ${run.name}` }
+        const dir = path.replace(/[\\/]package\.json$/i, '')
+        for (const body of got.bodies.slice(0, 4)) {
+          for (const inner of scriptRuns(body, 'bash', home).filter(r => r.kind !== 'pkg').slice(0, 4)) {
+            for (const p of scriptPaths(inner, dir, home)) {
+              const hit = await scriptFile($, p, inner.kind)
+              if (hit === 'missing') continue
+              if (hit !== null) return { phrase: clipPhrase(`${hit} (script)`), script: `package.json › ${run.name} › ${baseName(p)}` }
+              break
+            }
+          }
+        }
+        break
+      }
       const hit = await scriptFile($, path, run.kind)
       if (hit === 'missing') continue
       if (hit !== null) return { phrase: clipPhrase(`${hit} (script)`), script: baseName(path) }
@@ -229,7 +257,23 @@ async function scriptPhrase($: Engine, command: string, shell: Shell): Promise<{
   return null
 }
 
+/** 0.5.2: a package script's heavy phrase or texts, cached by file, size, mtime and script name. */
+async function packageFile($: Engine, path: string, name: string): Promise<{ phrase: string } | { bodies: string[] } | null | 'missing'> {
+  const a = await $.fs.stat(path).catch(() => null)
+  if (a === null || a.kind !== 'file') return 'missing'
+  const key = `${path}#${name}`
+  const cached = S.pkgCache.get(key)
+  if (cached && cached.mtimeMs === a.mtimeMs && cached.size === a.size) return cached.got
+  const text = await $.fs.read(path, { length: SCRIPT_MAX_BYTES }).then(String, () => null)
+  if (text === null) return null
+  const got = heavyInPackage(text, name, S.heavyList)
+  if (S.pkgCache.size > 200) S.pkgCache.clear()
+  S.pkgCache.set(key, { mtimeMs: a.mtimeMs, size: a.size, got })
+  return got
+}
+
 async function scriptFile($: Engine, path: string, kind: ScriptKind): Promise<string | null | 'missing'> {
+  if (kind === 'pkg') return null
   const stat = async () => $.fs.stat(path).catch(() => null)
   let a = await stat()
   if (a === null || a.kind !== 'file') return 'missing'
@@ -974,16 +1018,44 @@ async function commitWarning($: Engine, at: number) {
   if (!step.warn || pct === null) return
   logLine($, `MEM commit ${Math.round(pct)}% (warning at ${S.commitWarn}%)`)
   const procs = (await procTable($, at).catch(() => null)) ?? []
-  const top = [...procs].sort((a, b) => b.mem - a.mem).slice(0, 3)
   const mineKeys = new Set(S.record?.tree ?? [])
-  const own = procs.filter(p => mineKeys.has(keyOf(p))).sort((a, b) => b.mem - a.mem).slice(0, 3)
-  const names = top.map(p => `${p.name} ${bytes(p.mem)}`).join(', ')
+  // 0.5.2: each big process with the session that owns it, so a session can tell whether the pressure is its own.
+  const slots = await readSlots($, at).catch(() => [])
+  const owners = new Map<string, string>()
+  for (const s of slots) for (const k of s.tree ?? []) owners.set(k, s.sessionId === S.record?.sessionId ? 'this session' : (s.name || 'another session'))
+  const names = topUsers(procs, 3, p => owners.get(keyOf(p)) ?? null, p => `${p.name} ${bytes(p.mem)}`)
   $.ui.toast(`chaos-guardian: memory is ${Math.round(pct)}% committed (RAM + page file). New heavy commands are held${names ? `; biggest users: ${names}` : ''}.`)
   await note($, `⚠ memory ${Math.round(pct)}% committed · heavy commands held`, at, 10 * 60_000)
   if (!S.tellClaude) return
-  const ownText = own.length > 0 ? ` This session's biggest processes: ${own.map(p => `${p.name} (pid ${p.pid}) ${bytes(p.mem)}`).join(', ')}; /guardian lists their close handles, but ask the user before closing any.` : ''
+  const own = topUsers(procs.filter(p => mineKeys.has(keyOf(p))), 3, () => null, p => `${p.name} (pid ${p.pid}) ${bytes(p.mem)}`)
+  const ownText = own !== '' ? ` This session's biggest processes: ${own}; /guardian lists their close handles, but ask the user before closing any.` : ''
+  const allText = names !== '' ? ` Biggest users on the computer: ${names}.` : ''
+  // 0.5.2: this session's background runs, which keep growing while it is idle (12-01: two mutation runs).
+  const bgRuns = [...S.mine.filter(c => c.kind === 'bg').map(c => c.phrase), ...S.light.filter(l => l.taskId != null).map(() => 'a background command')]
+  const bgText = bgRuns.length > 0 ? ` This session has background runs still going (${[...new Set(bgRuns)].join(', ')}): check them now and stop (TaskStop) any you do not need this minute; rerun later with fewer workers.` : ''
+  const text = `chaos-guardian: the computer's memory is ${Math.round(pct)}% committed (RAM + page file; warning at ${S.commitWarn}%). Do not start heavy commands (tests, builds, installs) until it falls; prefer light work, and finish or stop background runs you no longer need.${allText}${bgText}${ownText}`
+  // An idle session would read the note only at its next turn: with background runs going, it is woken instead.
+  if (bgRuns.length > 0 && S.resumeWhenFree && S.isInteractive && S.record?.busy === false) {
+    S.resume.memwarn = { text }
+    return
+  }
+  await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } }).catch(() => undefined)
+}
+
+/**
+ * 0.5.2: a command that could not start a process (exit 66 or a no-memory status, nothing printed) gets one note,
+ * at most every 2 minutes, so Claude stops instead of retrying in another shell (12-01). Windows only; never
+ * changes the result.
+ */
+async function spawnFailureNote($: Engine, ran: { deny?: unknown; text?: unknown }, isBash: boolean) {
+  if (!S.isWindows || !S.tellClaude || ran.deny !== undefined || typeof ran.text !== 'string' || !isSpawnFailure(ran.text)) return
+  const at = await $.clock.now()
+  if (at - S.spawnToldAt < 2 * 60_000) return
+  S.spawnToldAt = at
+  const pct = await memNow($, at, 15_000).catch(() => null)
+  logLine($, `MEM spawn failure exit ${exitCodeOf(ran.text)}${pct === null ? '' : ` at commit ${Math.round(pct)}%`}`)
   await $.session
-    .append({ message: { type: 'user', content: [{ type: 'text', text: `chaos-guardian: the computer's memory is ${Math.round(pct)}% committed (RAM + page file; warning at ${S.commitWarn}%). Do not start heavy commands (tests, builds, installs) until it falls; prefer light work, and finish or stop background runs you no longer need.${ownText}` }] } })
+    .append({ message: { type: 'user', content: [{ type: 'text', text: spawnFailureText(exitCodeOf(ran.text), pct, S.commitLimit, isBash) }] } })
     .catch(() => undefined)
 }
 
@@ -1063,23 +1135,25 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
       const w = S.mine.find(x => x.kind === 'wait' && x.agent === agent)
       return w ? (w.since ?? w.claimAt) : null
     }
-    const tryBypass = async (t: number): Promise<Bypass> =>
+    // 0.5.2: `hs` gives this session's slot-taking holds (its fair share); without it only the wait cap applies.
+    const tryBypass = async (t: number, hs?: readonly Holder[]): Promise<Bypass> =>
       bypass((await cpuNow($, t)).cpu, await memNow($, t), waitedSince(), t, {
         headroomCpu: S.pace.headroomCpu ?? 0, maxWaitMs: S.pace.maxWaitMs ?? Infinity, commitLimit: S.commitLimit, commitWarn: S.commitWarn,
-      })
+      }, { held: hs === undefined ? Infinity : hs.filter(h => h.mine && h.claim?.kind !== 'wait').reduce((s, h) => s + h.weight, 0), fair: fairShare(S.pace.heavySlots) })
     let by: Bypass = null
     const waitedFrom = waitedSince()
     const pre = precheck(await seenFiles($, at), me, agent, at, S.pace, check, os)
     // An unreadable heavy file holds every slot (L2) and is never bypassed: the cross-session state is not known
     // (Codex code r2). It lapses on its own (15 min with a live owner), so this cannot stall for ever.
     const isUnreadable = (hs: readonly { claim: unknown }[]) => hs.some(h => h.claim === null)
-    if (!pre.ok && !isUnreadable(pre.holders)) by = await tryBypass(at)
+    if (!pre.ok && !isUnreadable(pre.holders)) by = await tryBypass(at, pre.holders)
     if (!pre.ok && by === null) {
       addWait(phrase, agent, at, pre.why)
       await save($)
+      const blamed = blameHolder(pre.holders, agent)
       const first = pre.why === 'queue'
         ? `${pre.ahead} earlier request${pre.ahead > 1 ? 's are' : ' is'} waiting for the heavy slot`
-        : holderText(pre.holders.find(h => !(h.mine && h.claim?.agent === agent && h.claim.kind === 'wait')) ?? pre.holders[0]!, at)
+        : blamed !== null ? holderText(blamed, at) : 'the heavy slots are full'
       return refuse($, phrase, agent, first.charAt(0).toUpperCase() + first.slice(1), at)
     }
     const c = newClaim('fg', phrase, agent, at, deadline(at))
@@ -1094,12 +1168,13 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
     if (isUnreadable(hs)) by = null
     // A headroom pass is re-checked here too (Codex code r3): CPU may have risen since the precheck. Only the wait
     // cap, once reached, is kept.
-    if (by !== 'cap' && !isUnreadable(hs) && rankOf(hs, me, c.id) >= S.pace.heavySlots) by = await tryBypass(at2)
+    if (by !== 'cap' && !isUnreadable(hs) && rankOf(hs, me, c.id) >= S.pace.heavySlots) by = await tryBypass(at2, hs.filter(h => h.claim?.id !== c.id))
     if (by === null && rankOf(hs, me, c.id) >= S.pace.heavySlots) {
       S.mine = S.mine.filter(x => x.id !== c.id)
       addWait(phrase, agent, at2, 'slot')
       await save($)
-      const other = hs.filter(h => h.claim?.id !== c.id).sort((a, b) => (a.claim?.claimAt ?? 0) - (b.claim?.claimAt ?? 0))[0]
+      const rest = hs.filter(h => h.claim?.id !== c.id).sort((a, b) => (a.claim?.claimAt ?? 0) - (b.claim?.claimAt ?? 0))
+      const other = rest.find(h => h.weight > 0) ?? rest[0]
       const why = other ? holderText(other, at2) : 'another heavy command started at the same moment'
       return refuse($, phrase, agent, why.charAt(0).toUpperCase() + why.slice(1), at2)
     }
@@ -1613,10 +1688,19 @@ const restoreMem = (m: MemStop, at: number) => () => {
  */
 async function resumeStep($: Engine) {
   if (!S.resumeWhenFree || !S.isInteractive || S.resumeBusy || S.record === null) return
-  if (S.resume.memstop === null && S.resume.cap === null) return
+  if (S.resume.memstop === null && S.resume.cap === null && S.resume.memwarn === null) return
   S.resumeBusy = true
   try {
     const at = await $.clock.now()
+    // 0.5.2: a memory warning for an idle session with background runs: sent as soon as nothing else is in flight.
+    // A session that turned busy meanwhile gets it as a note instead (turn.start).
+    const w = S.resume.memwarn
+    if (w !== null && S.record?.busy === false && !wakeInFlight(at)) {
+      S.resume.memwarn = null
+      return submitResume($, w.text, 'memory warning', at, () => {
+        if (S.resume.memwarn === null) S.resume.memwarn = w
+      })
+    }
     if (S.record?.busy !== false || S.mine.some(c => c.offer === 'sending') || wakeInFlight(at)) return
     const m = S.resume.memstop
     if (m !== null) {
@@ -2332,6 +2416,7 @@ export const register: Register = (on, options) => {
       try {
         const ran = await next(sent)
         logEnd($, n, command, ran, Math.round((Date.now() - t0) / 1000))
+        await spawnFailureNote($, ran, shell === 'bash').catch(() => undefined)
         return ran
       } catch (err) {
         logLine($, `END ${n} failed`)
@@ -2417,6 +2502,16 @@ export const register: Register = (on, options) => {
   // block the line, and an idle session can be woken when its slot frees). A sub-agent's end releases its claims.
   on('turn.start', async ($, e, next) => {
     if (e.agentId == null) await setBusy($, true)
+    // 0.5.2: a memory warning still waiting for an idle moment reaches the turn that started instead.
+    const w = e.agentId == null ? S.resume.memwarn : null
+    if (w !== null) {
+      S.resume.memwarn = null
+      // Awaited, so the note is in the conversation before this turn reads it (Codex code r1 #1); a failed append
+      // keeps it for the next idle wake or turn (r2 #1).
+      await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: w.text }] } }).catch(() => {
+        if (S.resume.memwarn === null) S.resume.memwarn = w
+      })
+    }
     return next(e)
   })
 

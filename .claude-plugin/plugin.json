@@ -1,6 +1,6 @@
 {
   "name": "chaos-guardian",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "See how much CPU and memory each Claude Code session takes, let heavy commands (tests, builds) take turns across sessions so the computer is not overloaded, keep a crash log so the next session knows where work stopped, and, with the opt-in guardian, close processes that ended sessions left behind.",
   "author": { "name": "SkillEra IO, LLC", "url": "https://skillera.io" },
   "license": "MIT",
@@ -76,7 +76,7 @@
       "type": "string",
       "title": "Heavy commands",
       "description": "Comma-separated commands that count as heavy, matched at the start of each part of a command line (npm/pnpm/yarn scripts by name, `npx` and paths ignored).",
-      "default": "vitest, jest, mocha, pytest, playwright test, npm test, npm run test, pnpm test, yarn test, bun test, cargo test, go test, dotnet test, mvn test, gradle test, gradlew test, stryker, npm run build, pnpm build, yarn build, next build, vite build, tsc, webpack, cargo build, dotnet build, mvn package, gradle build, gradlew build, docker build, docker buildx build, docker compose build, eslint, npm run lint, codex exec, git push"
+      "default": "vitest, jest, mocha, pytest, playwright test, npm test, npm run test, pnpm test, yarn test, bun test, cargo test, go test, dotnet test, mvn test, gradle test, gradlew test, stryker, node --test, npm run build, pnpm build, yarn build, next build, vite build, tsc, webpack, cargo build, dotnet build, mvn package, gradle build, gradlew build, docker build, docker buildx build, docker compose build, eslint, npm run lint, codex exec, git push"
     },
     "catchScripts": {
       "type": "boolean",

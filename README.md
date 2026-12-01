@@ -115,14 +115,17 @@ Settings live in `/config` under chaos-guardian:
 
 Every Bash and PowerShell command Claude runs, in the main session and in every sub-agent, passes by
 chaos-guardian first. A command is heavy when one of its parts starts with a phrase on the **Heavy commands**
-list. `cd app && npx vitest run`, `pnpm --filter web test`, `bash -c "npm run build"` and `python -m pytest` are
-heavy. `echo vitest`, `git log --grep vitest`, `vitest --version` and the text of a heredoc are not.
+list. `cd app && npx vitest run`, `pnpm --filter web test`, `bash -c "npm run build"`, `python -m pytest`,
+`timeout 900 npx next build`, `node --test` and `node node_modules/vitest/vitest.mjs run` are heavy. `echo vitest`,
+`git log --grep vitest`, `vitest --version`, `command -v tsc` and the text of a heredoc are not.
 
 A heavy command starts only when all of these hold:
 
 1. Fewer heavy commands run than **Heavy commands at once**, in this session or another, and no earlier refused
-   request is waiting for the free slot. Or the CPU is under **Run alongside below CPU** (it must be read to
-   count), in which case the slots don't matter. A command running longer than **Long hold** no longer takes a slot.
+   request is waiting for the free slot. Or the CPU is under **Run alongside below CPU** and committed memory is
+   15 points under the **Pacing memory limit** (both must be read to count) and the session holds less than half
+   the slots, in which case the slots don't matter: spare CPU is not spare memory, and one test run can grow by
+   several GB after it starts. A command running longer than **Long hold** no longer takes a slot.
 2. The computer's CPU is under the **Pacing CPU limit**. If the CPU can't be read, this check passes.
 3. The computer's committed memory (RAM + page file) is under the **Pacing memory limit**. If it can't be read,
    this check passes. After a memory refusal, the slot is offered again only once commit is 5 points under.
@@ -161,7 +164,10 @@ stops only for your decisions, or when its work is done.
   any session.
 - **Memory.** Most freezes on a busy PC come from running out of *commit* memory, not CPU: several test runs at
   8–14 GB each fill RAM and the page file. The row shows `commit NN%`; at the **Memory warning** level you get a
-  toast and Claude gets one note naming the biggest memory users (it never closes anything). The optional
+  toast and Claude gets one note naming the biggest memory users and the session each belongs to (it never closes
+  anything). A session that is idle while its background runs keep going is woken with that note, so it can stop
+  them. On Windows, a command that exits 66 (or with a no-memory status) and prints nothing gets a note too: a new
+  process could not start because memory is exhausted, so Claude stops instead of retrying in another shell. The optional
   **Node memory cap** sets `NODE_OPTIONS=--max-old-space-size` for heavy Node commands; it caps each Node process
   (and each worker), not a whole run, and a run that needs more fails with an out-of-memory error instead of
   freezing the computer.
@@ -175,7 +181,13 @@ stops only for your decisions, or when its work is done.
   the file (up to 256 KB; it never runs it) and looks for heavy commands: every command in a shell script, the
   command passed to `exec`/`spawn`/`execa`/`` $`…` `` in JavaScript (and step tables whose `cmd` such a call
   reads), and `subprocess`/`os.system` in Python. The claim others see says `<phrase> (script)`, never the script's
-  name. Limits: only the script the command names (not scripts it runs in turn); one literal `cd` before it is
+  name. **Package scripts** (`npm run db:mutants`, `pnpm e2e`) are read from the `package.json` in the command's
+  folder: the script's text, its `pre` script, `npm run` calls inside it, and one script file the text runs. A
+  script whose name says `mutants`, `mutation`, `stryker`, `e2e` or `bench` is heavy by its name. A `spawn` whose
+  argument array is declared earlier in the file (`const args = [...]`) is read too: the nearest assignment in a
+  block still open at the call, and not when a parameter or a declaration with no value of that name comes nearer
+  (a text reading, not a JavaScript parser: when unsure it misses rather than refuses). Limits: only the script the
+  command names (not scripts it runs in turn, apart from a package script's one); one literal `cd` before it is
   understood, not other shell state; a command built at run time is not seen; an interpreter option chaos-guardian
   does not know means the file is not read; in JavaScript and Python only the first 200 calls are read, each up to
   4,000 characters, and a Python f-string, or a triple-quoted string that spans lines or contains its own quote mark, is not read as a

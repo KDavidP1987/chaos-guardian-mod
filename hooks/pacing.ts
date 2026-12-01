@@ -8,7 +8,7 @@ import type { Claim, HeavyFile, Proc } from '../types'
 export const DEFAULT_HEAVY = [
   // tests
   'vitest', 'jest', 'mocha', 'pytest', 'playwright test', 'npm test', 'npm run test', 'pnpm test', 'yarn test',
-  'bun test', 'cargo test', 'go test', 'dotnet test', 'mvn test', 'gradle test', 'gradlew test', 'stryker',
+  'bun test', 'cargo test', 'go test', 'dotnet test', 'mvn test', 'gradle test', 'gradlew test', 'stryker', 'node --test',
   // builds and checks
   'npm run build', 'pnpm build', 'yarn build', 'next build', 'vite build', 'tsc', 'webpack', 'cargo build',
   'dotnet build', 'mvn package', 'gradle build', 'gradlew build', 'docker build', 'docker buildx build',
@@ -32,9 +32,34 @@ const VALUE_OPTS: Record<string, Set<string>> = {
   cargo: new Set(['-C', '--config', '-Z']),
 }
 
-/** `C:\x\npm.cmd` → `npm`; `./gradlew` → `gradlew`. */
+/** 0.5.2: package binaries whose entry file has a generic name, by package. */
+const PKG_BIN: Record<string, string> = { '@playwright/test': 'playwright', 'playwright': 'playwright', 'typescript': 'tsc' }
+const GENERIC_ENTRY = new Set(['cli', 'index', 'main', 'bin', 'run', 'start'])
+
+/**
+ * 0.5.2: the program a path inside `node_modules` stands for: `node_modules/.bin/vitest(.cmd)` → `vitest`,
+ * `node_modules/vitest/vitest.mjs` → `vitest`, `node_modules/typescript/bin/tsc` → `tsc`,
+ * `node_modules/@playwright/test/cli.js` → `playwright`. Null for any other path.
+ */
+export function nodeModulesBin(word: string): string | null {
+  const p = word.toLowerCase().replace(/\\/g, '/')
+  const k = p.lastIndexOf('node_modules/')
+  if (k < 0) return null
+  const rest = p.slice(k + 'node_modules/'.length).split('/').filter(Boolean)
+  if (rest.length < 2) return null
+  if (rest[0] === '.bin') return rest[1]!.replace(/\.(exe|cmd|bat|ps1|sh|js|mjs|cjs)$/, '')
+  const scoped = rest[0]!.startsWith('@')
+  const pkg = scoped ? `${rest[0]}/${rest[1] ?? ''}` : rest[0]!
+  if (scoped && rest.length < 3) return null
+  const base = rest[rest.length - 1]!.replace(/\.(js|mjs|cjs|ts|mts|cts)$/, '')
+  if (PKG_BIN[pkg] !== undefined && (GENERIC_ENTRY.has(base) || base === pkg)) return PKG_BIN[pkg]!
+  if (GENERIC_ENTRY.has(base)) return scoped ? null : pkg
+  return base
+}
+
+/** `C:\x\npm.cmd` → `npm`; `./gradlew` → `gradlew`; a `node_modules` binary path → its program (0.5.2). */
 export function normExe(word: string): string {
-  return word.toLowerCase().replace(/^.*[\\/]/, '').replace(/\.(exe|cmd|bat|ps1|sh)$/, '')
+  return nodeModulesBin(word) ?? word.toLowerCase().replace(/^.*[\\/]/, '').replace(/\.(exe|cmd|bat|ps1|sh)$/, '')
 }
 
 type Segment = string[]
@@ -217,7 +242,15 @@ const isAssign = (w: string) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w)
 /** Claims one session keeps at most (its file holds up to 64): beyond this, requests are refused unrecorded. */
 export const CLAIM_CAP = 16
 
-const WRAPPERS = new Set(['env', 'time', 'nice', 'nohup', 'sudo', 'call', 'npx', 'bunx', 'pnpx', 'command', 'exec'])
+// 0.5.2: `timeout 900 npx next build` (the 12-01 crash) and `cross-env`/`stdbuf` prefixes run the rest too.
+const WRAPPERS = new Set(['env', 'time', 'nice', 'nohup', 'sudo', 'call', 'npx', 'bunx', 'pnpx', 'command', 'exec', 'timeout', 'cross-env', 'stdbuf'])
+/** Node options whose next word is their value (0.5.2: `node -r x node_modules/vitest/vitest.mjs`). */
+const NODE_VALUE_OPTS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '--env-file', '--title', '-C', '--conditions', '--input-type',
+  // Code r1 #2: the test runner's own options with a value.
+  '--test-reporter', '--test-reporter-destination', '--test-name-pattern', '--test-skip-pattern', '--test-shard', '--test-concurrency', '--test-timeout',
+  '--test-coverage-include', '--test-coverage-exclude', '--test-isolation'])
+/** Code r1 #3: options with which a wrapper prints and runs nothing. */
+const INFO_ONLY = new Set(['--help', '--version'])
 /** Wrapper options whose next word is their value, not the command. */
 const WRAPPER_VALUE_OPTS: Record<string, Set<string>> = {
   env: new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string']),
@@ -227,6 +260,7 @@ const WRAPPER_VALUE_OPTS: Record<string, Set<string>> = {
   npx: new Set(['-p', '--package']),
   pnpx: new Set(['-p', '--package']),
   exec: new Set(['-a']),
+  timeout: new Set(['-s', '--signal', '-k', '--kill-after']),
 }
 
 /**
@@ -245,6 +279,8 @@ export function commandWords(seg: Segment): { words: string[] } | { inner: strin
       i++
       continue
     }
+    // 0.5.2: `command -v tsc` / `command -V tsc` only looks the name up.
+    if (exe === 'command' && /^-[vV]$/.test(w[i + 1] ?? '')) return null
     if (WRAPPERS.has(exe)) {
       i++
       // Their own options (`nice -n 5`, `npx -y`, `env -u CI`, `sudo -u bob`): skip flags, the value of an option
@@ -254,9 +290,29 @@ export function commandWords(seg: Segment): { words: string[] } | { inner: strin
         const opt = w[i]!
         i++
         if (opt === '--') break
+        // `timeout --help npx next build` prints help; nothing after it runs (Codex code r1 #3).
+        if (INFO_ONLY.has(opt)) return null
         if (i < w.length && (vals.has(opt) || /^\d+$/.test(w[i]!))) i++
       }
+      // `timeout [opts] DURATION cmd`: the duration is not the command.
+      if (exe === 'timeout' && /^\d+(\.\d+)?[smhd]?$/i.test(w[i] ?? '')) i++
       continue
+    }
+    // 0.5.2: `node [opts] <path in node_modules> …` runs that package's program (`node node_modules/vitest/vitest.mjs
+    // run`), and `node --test` is the built-in test runner, wherever the flag sits among node's own options.
+    if (exe === 'node' || exe === 'bun') {
+      let j = i + 1
+      let isTest = false
+      while (j < w.length && w[j]!.startsWith('-')) {
+        if (w[j] === '--test') isTest = true
+        j += NODE_VALUE_OPTS.has(w[j]!) ? 2 : 1
+      }
+      if (exe === 'node' && isTest) return { words: ['node', '--test', ...w.slice(i + 1).filter(x => x !== '--test')] }
+      if (j < w.length && nodeModulesBin(w[j]!) !== null) {
+        i = j
+        continue
+      }
+      break
     }
     if ((exe === 'pnpm' || exe === 'yarn' || exe === 'npm' || exe === 'bun') && ['exec', 'dlx', 'x'].includes((w[i + 1] ?? '').toLowerCase())) {
       i += 2
@@ -477,10 +533,32 @@ export type Bypass = 'headroom' | 'cap' | null
 export function bypass(
   cpu: number | null, commit: number | null, waitedSince: number | null, at: number,
   cfg: { headroomCpu: number; maxWaitMs: number; commitLimit: number; commitWarn: number },
+  share?: { held: number; fair: number },
 ): Bypass {
   if (waitedSince !== null && at - waitedSince >= cfg.maxWaitMs && !(commit !== null && commit >= cfg.commitWarn)) return 'cap'
-  if (cpu !== null && cpu < cfg.headroomCpu && !(commit !== null && commit >= cfg.commitLimit)) return 'headroom'
+  // 0.5.2: spare CPU is not spare memory. A heavy run past full slots also needs memory headroom (a known commit
+  // HEADROOM_COMMIT_MARGIN under the limit: one test run can grow by several GB after it starts), and a session
+  // already holding its fair share of the slots gets no extra run on spare CPU (12-01: one session's sub-agents
+  // and background runs took every core and the memory with it).
+  if (share !== undefined && share.held >= share.fair) return null
+  if (cpu !== null && cpu < cfg.headroomCpu && commit !== null && commit < cfg.commitLimit - HEADROOM_COMMIT_MARGIN) return 'headroom'
   return null
+}
+
+/** 0.5.2: points under the commit limit that a run past full slots needs. */
+export const HEADROOM_COMMIT_MARGIN = 15
+
+/** 0.5.2: the slots one session may hold before it gets no run past full slots: half of them, at least one. */
+export const fairShare = (heavySlots: number) => Math.max(1, Math.ceil(heavySlots / 2))
+
+/**
+ * 0.5.2: the holder a refusal names. A long hold (weight 0) takes no slot, so it is never blamed while a slot-taking
+ * holder exists (12-01: a 26-min push gate was named instead of the runs that held the slots). The caller's own
+ * wait ticket is never named.
+ */
+export function blameHolder(hs: readonly Holder[], agent: string | null): Holder | null {
+  const others = hs.filter(h => !(h.mine && h.claim?.agent === agent && h.claim.kind === 'wait'))
+  return others.find(h => h.weight > 0) ?? others[0] ?? hs[0] ?? null
 }
 
 // ── offers that hold (0.5, B1, B2) ──────────────────────────────────────────────────────────────────────────────

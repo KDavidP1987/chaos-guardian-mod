@@ -1,11 +1,72 @@
 // 0.5 (F3a): heavy work inside a script the command runs. Pure: finding the script, where it is, and what in it
 // would run a heavy command. Reading the file is register.tsx's (stat, read, stat again; cached).
-import { dropHeredocs, heavyPhrase, normExe, segments } from './pacing'
+import { commandWords, dropHeredocs, heavyPhrase, normExe, segments } from './pacing'
 import type { Shell } from './pacing'
 
-export type ScriptKind = 'sh' | 'ps1' | 'js' | 'py'
+/** `pkg` (0.5.2): a package-manager script, read from the package.json at `path`; `name` is the script. */
+export type ScriptKind = 'sh' | 'ps1' | 'js' | 'py' | 'pkg'
 /** A script a command segment runs: its path as written and the directories it may be relative to. */
-export type ScriptRun = { kind: ScriptKind; path: string; dirs: string[] }
+export type ScriptRun = { kind: ScriptKind; path: string; dirs: string[]; name?: string }
+
+const PMS = new Set(['npm', 'pnpm', 'yarn', 'bun'])
+
+/** 0.5.2: the package script a segment runs (`npm run db:mutants`, `pnpm e2e`), or null. */
+export function pkgScriptName(seg: readonly string[]): string | null {
+  const cw = commandWords([...seg])
+  if (cw === null || !('words' in cw)) return null
+  const [pm, run, name] = cw.words
+  return pm !== undefined && PMS.has(pm) && run === 'run' && name !== undefined && !name.startsWith('-') ? name : null
+}
+
+/** 0.5.2: script names that are heavy by themselves, whatever they run (mutation tests, end-to-end, benchmarks). */
+const HEAVY_SCRIPT_NAME = /(?:^|[:_.\-/])(mutants?|mutation|stryker|e2e|bench(?:mark)?s?)(?:[:_.\-/]|$)/i
+
+/**
+ * 0.5.2: what a package.json script would run. `phrase`: a heavy phrase in its text (its `pre` script, then itself,
+ * following `npm run <other>` of the same file three levels), or a heavy name. `bodies`: no phrase found; the
+ * texts the caller may read for script files. Null when the file or the script is not there.
+ */
+export function heavyInPackage(text: string, name: string, phrases: string[][]): { phrase: string } | { bodies: string[] } | null {
+  let scripts: Record<string, unknown>
+  try {
+    const j = JSON.parse(text) as { scripts?: unknown }
+    if (j === null || typeof j !== 'object' || j.scripts === null || typeof j.scripts !== 'object') return null
+    scripts = j.scripts as Record<string, unknown>
+  } catch {
+    return null
+  }
+  const look = (n: string): string | null => {
+    const v = scripts[n] ?? scripts[Object.keys(scripts).find(k => k.toLowerCase() === n.toLowerCase()) ?? '']
+    return typeof v === 'string' ? v : null
+  }
+  if (look(name) === null) return null
+  const bodies: string[] = []
+  const seen = new Set<string>()
+  const visit = (n: string, depth: number): string | null => {
+    if (depth > 3 || seen.has(n.toLowerCase())) return null
+    seen.add(n.toLowerCase())
+    for (const s of [`pre${n}`, n]) {
+      const body = look(s)
+      if (body === null) continue
+      const hit = heavyPhrase(body, 'bash', phrases)
+      if (hit !== null) return hit
+      for (const seg of segments(body, 'bash')) {
+        const inner = pkgScriptName(seg)
+        if (inner !== null) {
+          const h = visit(inner, depth + 1)
+          if (h !== null) return h
+        }
+      }
+      bodies.push(body)
+    }
+    // The script's text names no heavy program it runs: a heavy name still counts (read after the text, so the
+    // phrase names the real program when there is one).
+    const m = HEAVY_SCRIPT_NAME.exec(n)
+    return m ? `${m[1]!.toLowerCase()} (script name)` : null
+  }
+  const hit = visit(name, 0)
+  return hit !== null ? { phrase: hit } : { bodies }
+}
 
 /** The most of a script that is read. */
 export const SCRIPT_MAX_BYTES = 262_144
@@ -144,11 +205,14 @@ export function scriptRuns(command: string, shell: Shell, home: string): ScriptR
     for (const seg of segments(ps[p]!.text, shell)) {
       const dir = cdDir(seg, home)
       if (dir !== null) { cd = { dir, at: p }; continue }
-      const t = scriptTarget(seg)
+      const pkg = pkgScriptName(seg)
+      const t = pkg !== null ? { kind: 'pkg' as const, path: 'package.json', name: pkg } : scriptTarget(seg)
       if (t === null) continue
       let dirs = ['']
       if (cd !== null) {
-        const between = ps.slice(cd.at + 1, p + 1).map(x => x.sep)
+        // 0.5.2: a pipe after the cd's own list (`cd x && npm ci | tail -2; npm run y`) leaves the directory as
+        // the cd set it, as `;` does; only a pipe right after the cd puts the cd itself in a subshell.
+        const between = ps.slice(cd.at + 1, p + 1).map((x, k) => (k > 0 && x.sep === '|' ? ';' : x.sep))
         // Code r1 #6: `&&` only → the cd's directory; `&&`/`;` (newline) → it, then the session's; any `||`, `|`
         // or `&` → the cd is ignored (its directory cannot be, or is not known to be, where the script runs).
         dirs = between.every(s => s === '&&') ? [cd.dir]
@@ -163,13 +227,19 @@ export function scriptRuns(command: string, shell: Shell, home: string): ScriptR
 const isAbs = (p: string) => p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('\\\\')
 const join = (a: string, b: string) => `${a.replace(/[\\/]+$/, '')}/${b.replace(/^\.[\\/]/, '')}`
 
+/** 0.5.2: on Windows, a Git Bash path (`/c/dev/x`) as the drive path the file system reads (`C:/dev/x`). */
+export const msysToWin = (p: string, windows: boolean) =>
+  windows ? p.replace(/^\/([A-Za-z])(?=\/|$)/, (_, d: string) => `${d.toUpperCase()}:`) : p
+
 /** The absolute paths to try for a script, in order. */
 export function scriptPaths(run: ScriptRun, sessionDir: string, home: string): string[] {
-  let p = run.path
+  const win = /^[A-Za-z]:[\\/]/.test(sessionDir)
+  let p = msysToWin(run.path, win)
   if (p === '~' || p.startsWith('~/') || p.startsWith('~\\')) p = `${home}${p.slice(1)}`
   if (isAbs(p)) return [p]
   const out: string[] = []
-  for (const d of run.dirs) {
+  for (const raw of run.dirs) {
+    const d = msysToWin(raw, win)
     const base = d === '' ? sessionDir : isAbs(d) ? d : join(sessionDir, d)
     const full = join(base, p)
     if (!out.includes(full)) out.push(full)
@@ -263,6 +333,24 @@ function callArgs(src: string, open: number): string {
   return src.slice(open + 1, stop)
 }
 
+/** 0.5.2: the text inside the `[` at `open` and its matching `]`, strings respected; bounded like callArgs. */
+function bracketBody(src: string, open: number): string {
+  let depth = 0
+  const stop = Math.min(src.length, open + MAX_ARGS_CHARS)
+  for (let j = open; j < stop; j++) {
+    const c = src[j]!
+    if (c === "'" || c === '"' || c === '`') {
+      let k = j + 1
+      while (k < stop && src[k] !== c) { if (src[k] === '\\') k++; k++ }
+      j = k
+      continue
+    }
+    if (c === '[') depth++
+    else if (c === ']' && --depth === 0) return src.slice(open + 1, j)
+  }
+  return src.slice(open + 1, stop)
+}
+
 /** String literals in `text` (no template with `${`), in order. */
 function literals(text: string): string[] {
   const out: string[] = []
@@ -301,6 +389,44 @@ function jsCandidates(src: string): string[] {
     calls.push({ at: m.index!, args })
     const c = callCommand(args)
     if (c !== null) out.push(c)
+    // 0.5.2: `spawn(process.execPath, args)` with `const args = [path.join(ROOT, "node_modules/vitest/vitest.mjs"),
+    // "run", …]` earlier in the file: an argument naming an array literal is read as that array (12-01 crash). Done
+    // whenever the program is not a string literal: an options array (`stdio: ["ignore", "pipe"]`) is no command.
+    if (!/^\s*['"`]/.test(args)) {
+      for (const id of new Set(args.match(/(?<![\w$.])[A-Za-z_$][\w$]*(?![\w$])/g) ?? [])) {
+        // Code r1 #4: the nearest binding before the call (a declaration or a plain reassignment), not the first.
+        const esc = id.replace(/\$/g, '\\$')
+        // Code r2 #2: only bindings whose block is still open at the call (no `}` between them closes it).
+        const inScope = (from: number) => {
+          let depth = 0
+          for (let k = from; k < m.index!; k++) {
+            if (mask[k] === '{') depth++
+            else if (mask[k] === '}' && --depth < 0) return false
+          }
+          return true
+        }
+        const before = mask.slice(0, m.index!)
+        // Code r3 #1: a parameter list naming it (`function b(args) {`, `(args) => {`) and a declaration with no
+        // value (`let args;`) shadow an outer array: they count as bindings that are no array.
+        const shadows = [
+          ...[...before.matchAll(new RegExp(`\\(([^()]*)\\)\\s*(?:=>\\s*)?\\{`, 'g'))]
+            // `if (…) {`, `while (…) {` and the like are conditions, not parameter lists (`catch (e) {` binds).
+            .filter(x => !/\b(?:if|for|while|switch|with)\s*$/.test(before.slice(Math.max(0, x.index! - 12), x.index!)))
+            .filter(x => new RegExp(`(?<![\\w$.])${esc}(?![\\w$])`).test(x[1]!)).map(x => ({ index: x.index!, isArray: false, text: '' })),
+          ...[...before.matchAll(new RegExp(`\\b(?:let|var)\\s+${esc}(?![\\w$])(?!\\s*=)`, 'g'))].map(x => ({ index: x.index!, isArray: false, text: '' })),
+          // Code r4 #1: an arrow's bare parameter, `args => {`.
+          ...[...before.matchAll(new RegExp(`(?<![\\w$.])${esc}\\s*=>\\s*\\{`, 'g'))].map(x => ({ index: x.index!, isArray: false, text: '' })),
+        ]
+        const assigns = [...before.matchAll(new RegExp(`(?:\\b(?:const|let|var)\\s+|(?<![\\w$.]))${esc}\\s*=(?!=)\\s*(\\[)?`, 'g'))]
+          .map(x => ({ index: x.index!, isArray: x[1] !== undefined, text: x[0] }))
+        const all = [...assigns, ...shadows].filter(x => inScope(x.index)).sort((a, b) => a.index - b.index)
+        const nearest = all[all.length - 1]
+        // The nearest binding is no array literal: not read (a value built at run time is not seen).
+        if (nearest === undefined || !nearest.isArray) continue
+        const words = literals(bracketBody(code, nearest.index + nearest.text.length - 1))
+        if (words.length > 0) out.push(words.join(' '))
+      }
+    }
   }
   // zx: a `$` right before a template literal (found in the mask, read from the code).
   for (const m of mask.matchAll(/\$`/g)) {

@@ -87,7 +87,40 @@ export function warnStep(isArmed: boolean, pct: number | null, warnAt: number): 
  * Heavy phrases that run Node, which the memory cap applies to (C8). Others (cargo, go, docker…) never; Bun is
  * left out because it does not read NODE_OPTIONS.
  */
-const NODE_PHRASE = /^(vitest|jest|mocha|playwright test|stryker|next build|vite build|tsc|webpack|eslint|(npm|pnpm|yarn)( run)? [\w:.-]+)$/
+const NODE_PHRASE = /^(vitest|jest|mocha|playwright test|stryker|node --test|next build|vite build|tsc|webpack|eslint|(npm|pnpm|yarn)( run)? [\w:.-]+)$/
+
+/**
+ * 0.5.2: exit codes Windows gives a process that could not start for lack of memory: Git Bash's fork failure (66),
+ * STATUS_NO_MEMORY (0xC0000017) and STATUS_DLL_INIT_FAILED (0xC0000142), signed or not.
+ */
+const SPAWN_FAIL = new Set(['66', '-1073741801', '3221225495', '-1073741502', '3221225794'])
+
+/**
+ * 0.5.2: whether a tool result reads as "the shell could not start a process": one of those codes and no other
+ * output (12-01: every Bash call, even `echo`, exited 66 with nothing printed at 93% commit).
+ */
+export function isSpawnFailure(text: string): boolean {
+  const m = /^Exit code (-?\d+)\s*([\s\S]*)$/.exec(text.trim())
+  return m !== null && SPAWN_FAIL.has(m[1]!) && m[2]!.trim() === ''
+}
+
+/** 0.5.2: what Claude reads after such a failure; `pct` is the commit reading, if any. */
+export function spawnFailureText(code: string, pct: number | null, limit: number, isBash: boolean): string {
+  const now = pct === null ? 'the memory reading is not available' : `memory is ${Math.round(pct)}% committed (limit ${limit}%)`
+  return `chaos-guardian: this command ended with exit ${code} and printed nothing. On Windows that means a new process could not start, almost always because the computer's memory (RAM + page file) is exhausted; ${now}. It is not a broken ${isBash ? 'Bash' : 'shell'}: do not retry it and do not switch to ${isBash ? 'PowerShell' : 'another shell'}, which needs memory too. Stop starting commands, stop background runs you do not need (TaskStop), and tell the user; chaos-guardian notes here when memory is back under the limit.`
+}
+
+/** 0.5.2: the code of a result `isSpawnFailure` accepted. */
+export const exitCodeOf = (text: string) => /^Exit code (-?\d+)/.exec(text.trim())?.[1] ?? '?'
+
+/**
+ * 0.5.2: the memory warning's biggest-process line: processes with a size (a 0-byte row is a listing that gave no
+ * size, not a process using none), each with the session that owns it when one does.
+ */
+export function topUsers<P extends { mem: number }>(procs: readonly P[], n: number, ownerOf: (p: P) => string | null, fmt: (p: P) => string): string {
+  return [...procs].filter(p => p.mem > 0).sort((a, b) => b.mem - a.mem).slice(0, n)
+    .map(p => { const o = ownerOf(p); return o === null ? fmt(p) : `${fmt(p)} [${o}]` }).join(', ')
+}
 
 export const isNodePhrase = (phrase: string) => NODE_PHRASE.test(phrase)
 

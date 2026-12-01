@@ -959,13 +959,39 @@ test('0.4 spare CPU: with the one slot held by another session, a heavy command 
   bash(on, ran)
   files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify(otherSlot(T0)))
   files.set(`${BASE}/heavy/slot-01.json`, JSON.stringify(heavyOf('other', [otherClaim()])))
-  await start($, clock)
-  await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
-  expect(ran).toEqual(['npx vitest run'])
-  await step(clock, 1_000)
-  expect(JSON.stringify(session.appended())).toContain('spare CPU (30%)')
-  await step(clock, 3_000)
-  expect(logsOf(files)[0]![1]).toContain('PACE headroom vitest')
+  // 0.5.2: spare CPU needs a known commit with headroom too (limit 80 − 15).
+  MEM.now = memAt(50)
+  try {
+    await start($, clock)
+    await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+    expect(ran).toEqual(['npx vitest run'])
+    await step(clock, 1_000)
+    expect(JSON.stringify(session.appended())).toContain('spare CPU (30%)')
+    await step(clock, 3_000)
+    expect(logsOf(files)[0]![1]).toContain('PACE headroom vitest')
+  } finally {
+    MEM.now = ''
+  }
+})
+
+test('0.5.2 spare CPU without memory headroom: the slot holder is waited for (12-01)', { options: { heavySlots: 1 } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs, CPU_30)
+  bash(on, ran)
+  files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify(otherSlot(T0)))
+  files.set(`${BASE}/heavy/slot-01.json`, JSON.stringify(heavyOf('other', [otherClaim()])))
+  MEM.now = memAt(70)
+  try {
+    await start($, clock)
+    const r = await settle(clock, call($, { tool: 'Bash', command: 'timeout 900 npx vitest run --maxWorkers=2' }))
+    expect(ran).toEqual([])
+    expect(String((r as { deny?: string }).deny)).toContain('vitest')
+  } finally {
+    MEM.now = ''
+  }
 })
 
 test('0.4 spare CPU never overrides an unreadable heavy file of a live session (L2, Codex r2)', async ($, on) => {
