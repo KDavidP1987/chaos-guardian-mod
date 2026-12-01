@@ -26,6 +26,8 @@ import {
   warnStep, bigText, bigToast, bigToTell, oomKind, oomText, processSizes,
 } from './memguard'
 import type { Big } from './memguard'
+import { cacheOpText, isMissingBrowser, missingBrowserText, playwrightCacheOp } from './sharedcache'
+import type { CacheOp } from './sharedcache'
 import {
   LOG_NAME, OUT_LINES, SCAN_UNITS, clip, exitOf, isClean, isCrash, lineOf, mask, parseHeader, parseLog, parseLogName,
   pruneNames, pushOut, pushRing, recoveryNote, render, slugOf, tagRuns, tailOf,
@@ -89,6 +91,9 @@ const S = {
   capErrLogged: false,
   /** 0.6 (G1): the per-process cap the running keeper reports as set, in MB; 0 without one. */
   capActiveMB: 0,
+  /** 0.6.1 (G9): when each Playwright cache note and the missing-browser note were last given. */
+  cacheToldAt: {} as Partial<Record<CacheOp, number>>,
+  missingBrowserToldAt: 0,
   tellClaude: true,
   cfg: { orphanGraceMs: 600_000, idleMs: 1_800_000, idleMemBytes: 300 * 1024 ** 2, threshold: 90, sustainedMs: 600_000, protectedNames: [] } as GuardianConfig,
   generation: 0,
@@ -1126,10 +1131,35 @@ async function spawnFailureNote($: Engine, ran: { deny?: unknown; text?: unknown
  * 0.6 (G1): a command whose output shows a process running out of memory gets one note, at most every 2 minutes, so
  * Claude does not rerun it unchanged. Never changes the result.
  */
+/** A command that ran and failed: an error result, or an `Exit code` line other than 0. */
+const ranFailed = (ran: { deny?: unknown; text?: unknown; isError?: unknown }): ran is { text: string } =>
+  ran.deny === undefined && typeof ran.text === 'string' && (ran.isError === true || /^Exit code (?!0\b)-?\d+/m.test(ran.text))
+
+/** 0.6.1 (G9): the note before a Playwright install/uninstall; once per kind of change every 10 minutes. */
+async function cacheOpNote($: Engine, command: string, shell: Shell) {
+  if (!S.tellClaude) return
+  const op = playwrightCacheOp(command, shell)
+  if (op === null) return
+  const at = await $.clock.now()
+  if (at - (S.cacheToldAt[op] ?? 0) < 10 * 60_000) return
+  S.cacheToldAt = { ...S.cacheToldAt, [op]: at }
+  logLine($, `NOTE playwright ${op}`)
+  await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: cacheOpText(op) }] } }).catch(() => undefined)
+}
+
+/** 0.6.1 (G9): a run that failed for a browser missing from Playwright's cache; at most every 10 minutes. */
+async function missingBrowserNote($: Engine, ran: { deny?: unknown; text?: unknown; isError?: unknown }) {
+  if (!S.tellClaude || !ranFailed(ran) || !isMissingBrowser(ran.text.slice(-200_000))) return
+  const at = await $.clock.now()
+  if (at - S.missingBrowserToldAt < 10 * 60_000) return
+  S.missingBrowserToldAt = at
+  logLine($, 'NOTE playwright browser missing')
+  await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: missingBrowserText }] } }).catch(() => undefined)
+}
+
 async function oomNote($: Engine, ran: { deny?: unknown; text?: unknown; isError?: unknown }) {
-  if (!S.tellClaude || ran.deny !== undefined || typeof ran.text !== 'string') return
   // Only a failed command: a grep through old logs that prints these words is not one.
-  if (ran.isError !== true && !/^Exit code (?!0\b)-?\d+/m.test(ran.text)) return
+  if (!S.tellClaude || !ranFailed(ran)) return
   const kind = oomKind(ran.text.slice(-200_000))
   if (kind === null) return
   const at = await $.clock.now()
@@ -2541,6 +2571,8 @@ export const register: Register = (on, options) => {
     const shell = (e.tool === 'Bash' ? 'bash' : 'powershell') as Shell
     const who = typeof e.agentId === 'string' ? ` [agent ${e.agentId.slice(0, 8)}]` : ''
     const bg = input.run_in_background === true ? ' [bg]' : ''
+    // 0.6.1 (G9): a Playwright install/uninstall can delete browsers other checkouts use: a note, never a hold.
+    await cacheOpNote($, command, shell).catch(() => undefined)
     /** RUN on disk before the command starts (C1), END after; a log failure never touches the call. */
     const logged = async (sent: typeof e, capNote = '') => {
       const n = await logRun($, `${e.tool}${who}${bg}${capNote} ${command}`).catch(() => 0)
@@ -2550,6 +2582,7 @@ export const register: Register = (on, options) => {
         logEnd($, n, command, ran, Math.round((Date.now() - t0) / 1000))
         await spawnFailureNote($, ran, shell === 'bash').catch(() => undefined)
         await oomNote($, ran).catch(() => undefined)
+        await missingBrowserNote($, ran).catch(() => undefined)
         return ran
       } catch (err) {
         logLine($, `END ${n} failed`)

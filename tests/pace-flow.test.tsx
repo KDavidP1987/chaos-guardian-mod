@@ -1862,3 +1862,34 @@ test('0.5.1 R1: with "Close stray test workers" off they are listed, not closed,
     STRAY.out = '[]'
   }
 })
+
+test('0.6.1 G9: a Playwright install runs unchanged with a note first; a missing-browser failure gets the recovery note', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  const session = mock.session(on)
+  engine(on, files, runs)
+  const ran: string[] = []
+  ;(on as any)('tool.call', (_: unknown, e: { command?: string }) => {
+    ran.push(String(e.command))
+    return String(e.command).includes('playwright test')
+      ? { result: { stdout: '', stderr: '', interrupted: false }, isError: true, text: "Exit code 1\nError: browserType.launch: Executable doesn't exist at C:\\Users\\me\\AppData\\Local\\ms-playwright\\chromium_headless_shell-1255\\chrome-win\\headless_shell.exe" }
+      : { result: { stdout: 'ok', stderr: '', interrupted: false }, text: 'ok' }
+  })
+  await start($, clock)
+  const told = () => JSON.stringify(session.appended())
+  const got = await settle(clock, call($, { tool: 'Bash', command: 'npx playwright install chromium' }))
+  // Warn only: the command reached the engine as it was, and its result is untouched.
+  expect(ran).toEqual(['npx playwright install chromium'])
+  expect(got.deny).toBe(undefined)
+  expect(told()).toContain('PLAYWRIGHT_SKIP_BROWSER_GC=1')
+  // Once per 10 minutes; with the variable set, no note at all.
+  const before = told()
+  await settle(clock, call($, { tool: 'Bash', command: 'npx playwright install webkit' }))
+  await settle(clock, call($, { tool: 'Bash', command: 'PLAYWRIGHT_SKIP_BROWSER_GC=1 npx playwright install firefox' }))
+  expect(told()).toBe(before)
+  expect(ran.length).toBe(3)
+  // Another session's cleanup took this checkout's browser: the failed run gets the recovery note.
+  await settle(clock, call($, { tool: 'Bash', command: 'npx playwright test --workers=1 e2e/login.spec.ts' }))
+  expect(told()).toContain('run `npx playwright install` (with the browsers the tests use) in this checkout')
+})

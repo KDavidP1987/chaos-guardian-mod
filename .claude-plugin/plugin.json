@@ -1,6 +1,6 @@
 {
   "name": "chaos-guardian",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "See how much CPU and memory each Claude Code session takes, let heavy commands (tests, builds) take turns across sessions so the computer is not overloaded, stop one runaway process before it fills memory, keep a crash log so the next session knows where work stopped, and close processes that ended sessions left behind.",
   "author": { "name": "SkillEra IO, LLC", "url": "https://skillera.io" },
   "license": "MIT",

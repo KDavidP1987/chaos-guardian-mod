@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.1 (2026-12-01)
+
+- **Playwright's shared browser cache.** `playwright install` ends by deleting every cached browser that no
+  registered checkout uses, so a worktree that never ran it itself can lose its browsers to another session's
+  install. Before a `playwright install` (without `PLAYWRIGHT_SKIP_BROWSER_GC=1`) or `playwright uninstall`, Claude
+  gets a note saying what may be deleted and how to avoid it. A run that then fails with Playwright's
+  "Executable doesn't exist … ms-playwright" error gets a note saying how to restore the browser. Notes only: the
+  command is never held or changed.
+
 ## 0.6.0 (2026-12-01)
 
 The gaps the 12-01 sessions reported after 0.5.2. **Restart every open Claude Code session after updating.**

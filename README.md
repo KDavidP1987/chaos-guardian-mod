@@ -188,6 +188,10 @@ stops only for your decisions, or when its work is done.
   command that is running.
 - **Refusals say what did not run.** When a refused command had other parts (an edit, then `tsc`), Claude is told
   none of it ran and which parts to run alone. A sub-agent is told to return to its parent instead of polling.
+- **Playwright's shared browsers.** `playwright install` deletes cached browsers that no registered checkout uses,
+  which can take another worktree's browsers away. Before an install (without `PLAYWRIGHT_SKIP_BROWSER_GC=1`) or an
+  uninstall, Claude gets a note on what may be deleted and how to avoid it; a run that fails with "Executable
+  doesn't exist … ms-playwright" gets the way to restore it. Notes only; the command is never held or changed.
 - **A crashed session can't block you.** A hold whose session has ended expires; `/pace` shows each hold and its
   age.
 - **You stay in charge.** `/pace allow` lets one command through now; `/pace off` stops pacing in this session.
