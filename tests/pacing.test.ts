@@ -49,7 +49,9 @@ test('heavy: prefixes, paths, package-manager options and scripts', () => {
   expect(heavy('sudo -u builduser -g staff cargo test')).toBe('cargo test')
   expect(heavy('env --chdir=web next build')).toBe('next build')
   expect(heavy('npx -p typescript@5.6.3 tsc -p .')).toBe('tsc')
-  expect(heavy('codex exec -s read-only - < prompt.txt')).toBe('codex exec')
+  // 0.6 (G8): light by default; still heavy when a user lists it.
+  expect(heavy('codex exec -s read-only - < prompt.txt')).toBe(null)
+  expect(heavyPhrase('codex exec -s read-only - < prompt.txt', 'bash', parseHeavyList('codex exec, git push'))).toBe('codex exec')
   expect(heavy('docker compose build web')).toBe('docker compose build')
 })
 

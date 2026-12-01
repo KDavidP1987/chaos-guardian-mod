@@ -1713,11 +1713,12 @@ test('0.5.1 R1: a killed task\'s recorded processes are checked 30 s on; closed 
     expect(STRAY.inputs).toEqual([])
     await jump(clock, 45_000)
     // Only the killed task's own processes, once.
-    expect(STRAY.inputs.map(s => JSON.parse(s))).toEqual([{ mode: 'close', keys: ['51@1', '50@0'] }])
-    expect(toasts.some(t => t.includes('closed 2 test worker processes'))).toBe(true)
+    // 0.6 (G2): the protected names go along, so they are never closed.
+    expect(STRAY.inputs.map(s => JSON.parse(s))).toEqual([{ mode: 'close', keys: ['51@1', '50@0'], protected: ['code', 'cursor', 'explorer', 'chrome', 'msedge', 'firefox', 'safari', 'finder', 'terminal', 'windowsterminal', 'wt', 'iterm2', 'docker', 'dockerd', 'ollama'] }])
+    expect(toasts.some(t => t.includes('closed 2 leftover processes'))).toBe(true)
     await jump(clock, 2 * MIN)
     expect(resumes().length).toBe(1)
-    expect(resumes()[0]).toContain('closed 2 test worker processes the stopped command left running, 8.0 GB in all')
+    expect(resumes()[0]).toContain('closed 2 leftover processes the stopped command left running, 8.0 GB in all')
     // A killed task whose own shell was never told apart: its session-wide keys are never used; nothing to check,
     // and the resume is not held.
     await notify($, memStop('bk3'))
@@ -1854,7 +1855,7 @@ test('0.5.1 R1: with "Close stray test workers" off they are listed, not closed,
     await notify($, memStop('bk1'))
     await jump(clock, 3 * MIN)
     expect(JSON.parse(STRAY.inputs[0]!).mode).toBe('list')
-    expect(resumes()[0]).toContain('left 1 test worker process running')
+    expect(resumes()[0]).toContain('left 1 process running')
     expect(resumes()[0]).toContain('/guardian close <pid>')
   } finally {
     MEM.now = ''

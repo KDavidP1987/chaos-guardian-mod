@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.6.0 (2026-12-01)
+
+The gaps the 12-01 sessions reported after 0.5.2. **Restart every open Claude Code session after updating.**
+
+- **One process too big.** A process a session started that holds 8 GB or more (setting **Big process warning**)
+  gets a toast and a note for that session's Claude naming it, its run and what to do. Usually a leak, such as
+  databases or browsers a test never closes. An idle session whose background run it is gets woken.
+- **Per-process cap (Windows).** No single process of a session may commit more than 16 GB (setting
+  **Per-process memory cap**, never below the warning size, needs **Count every process**). Past it, its next
+  allocation fails and that process ends with an out-of-memory error, while the rest of the computer stays up.
+  When a command fails that way, Claude gets a note saying why instead of rerunning it unchanged.
+- **A stopped run's whole leftover tree is closed**, drivers too (`node scripts/x.mjs` that restarts its
+  workers), parents first, in up to three passes so nothing slips back. Protected names are never closed. The
+  setting is now titled **Close a stopped run's leftovers** (same key).
+- **Small runs go through.** One to five named test files with at most 2 workers
+  (`npx vitest run --maxWorkers=2 a.test.ts`), or eslint on up to 20 named files, runs even with the slots full
+  or the CPU busy. At most as many small runs as heavy slots at once; memory still holds them. The refusal names
+  exactly that form.
+- **Clearer refusals.** A refused command with other parts says that nothing in it ran, naming them (an edit
+  before `tsc`). A sub-agent is told to return to its parent instead of sleeping or polling.
+- **A waiting `git push` goes first** in the line. It never stops a running command.
+- **Orphans of ended sessions are closed by default** (setting **Close what ended sessions left**), also with
+  the guardian off. Idle flags and the overload warning stay with the guardian.
+- **The crash note lists background runs** that were still going, since their output may be cut off.
+- **`codex exec` is no longer heavy by default.** Add it to **Heavy commands** to pace it.
+
 ## 0.5.2 (2026-12-01)
 
 Memory first. On 12-01 four sessions filled commit memory (RAM + page file) to 100 % and every session crashed:

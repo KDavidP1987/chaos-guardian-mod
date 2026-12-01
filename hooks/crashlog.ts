@@ -175,6 +175,26 @@ export function inFlight(lines: readonly string[]): string[] {
   })
 }
 
+/**
+ * 0.6 (G5): background runs still going when the log stopped: the RUN line of each `END <n> started bg <task>` with
+ * no later `BGEND <task>`. A background start's END comes at once, so `inFlight` never lists it.
+ */
+export function bgInFlight(lines: readonly string[]): string[] {
+  // In order: a start opens its task id, a later BGEND closes what is open then; a start after it opens again.
+  const runs = new Map<string, string>()
+  const open = new Map<string, string[]>()
+  for (const l of lines) {
+    const body = l.slice(13)
+    const r = body.match(/^RUN (\S+) /)
+    if (r) runs.set(r[1]!, l)
+    const e = body.match(/^END (\S+) started bg (\S+)/)
+    if (e) open.set(e[2]!, [...(open.get(e[2]!) ?? []), runs.get(e[1]!) ?? l])
+    const b = body.match(/^BGEND (\S+)/)
+    if (b) open.delete(b[1]!)
+  }
+  return [...open.values()].flat()
+}
+
 // ── recovery ────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** Whether a process (pid + creation time) is alive now; `unknown` when no listing could be had. */
@@ -198,7 +218,9 @@ export function recoveryNote(o: { header: Header; lines: readonly string[]; ende
   const mem = [...o.lines].reverse().find(l => kindOf(l) === 'MEM')
   const ago = Math.max(0, Math.round((o.startedAt - o.endedAt) / 60_000))
   const head = `chaos-guardian: the previous session in this folder (${o.header.sessionId.slice(0, 8)}) ended without a clean exit at ${clockOf(o.endedAt).slice(0, 8)} (${ago} min before this one started).`
-  const run = ` Still running when it stopped: ${running.length > 0 ? running.slice(-3).map(l => clip(l, 200)).join(' | ') : 'nothing'}.`
+  const bg = bgInFlight(o.lines)
+  const run = ` Still running when it stopped: ${running.length > 0 ? running.slice(-3).map(l => clip(l, 200)).join(' | ') : 'nothing'}.` +
+    (bg.length > 0 ? ` Background runs still going then (their output may be cut off; rerun them if they matter): ${bg.slice(-3).map(l => clip(l, 160)).join(' | ')}.` : '')
   const tail = `${mem ? ` Memory at the end: ${clip(mem.slice(13), 40)}.` : ''} Full log: ${o.path}. If the terminal filled with junk text, that was mouse reporting left on: see /guardian mouse.`
   let body = ` Last steps: ${steps.join(' | ')}.`
   // The steps give way first, so the running command, the path and the mouse hint always fit.

@@ -124,6 +124,75 @@ export function topUsers<P extends { mem: number }>(procs: readonly P[], n: numb
 
 export const isNodePhrase = (phrase: string) => NODE_PHRASE.test(phrase)
 
+// ── one process too big (0.6, G1) ───────────────────────────────────────────────────────────────────────────────
+
+/**
+ * The settings `processWarnGB` (default 8) and `processCapGB` (default 16) as bytes and MB. 0 turns either off; a cap
+ * is never below the warning size; both are clamped to 1–1024 GB.
+ */
+export function processSizes(warnGB: unknown, capGB: unknown): { warnBytes: number; capMB: number } {
+  const gb = (v: unknown, d: number) => {
+    if (v === undefined || v === null || v === '') return d
+    const n = Number(v)
+    if (!Number.isFinite(n) || n <= 0) return n === 0 ? 0 : d
+    return Math.min(1024, Math.max(1, n))
+  }
+  const warn = gb(warnGB, 8)
+  let cap = gb(capGB, 16)
+  if (cap > 0 && warn > 0 && cap < warn) cap = warn
+  return { warnBytes: Math.round(warn * 1024 ** 3), capMB: Math.round(cap * 1024) }
+}
+
+/** One big process a reading or a snapshot reports: its key (pid, or pid@created) and its size in bytes. */
+export type Big = { key: string; pid: number; bytes: number }
+
+/**
+ * Which big processes to tell about now: at or over `warnBytes`, not told before while they lived. `told` comes back
+ * keeping only the keys still present (a process that left can be told again if its key returns, e.g. pid reuse).
+ */
+export function bigToTell(bigs: readonly Big[], live: ReadonlySet<string>, told: ReadonlySet<string>, warnBytes: number): { tell: Big[]; told: Set<string> } {
+  const kept = new Set([...told].filter(k => live.has(k)))
+  if (!(warnBytes > 0)) return { tell: [], told: kept }
+  const tell = bigs.filter(b => b.bytes >= warnBytes && !kept.has(b.key)).sort((a, b) => b.bytes - a.bytes)
+  for (const b of tell) kept.add(b.key)
+  return { tell, told: kept }
+}
+
+const gbText = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`
+
+/** What Claude reads about a big process of its own session. `name` and `what` (the run it belongs to) when known. */
+export function bigText(b: Big, name: string | null, what: string | null, capMB: number, isWindows: boolean): string {
+  const who = `${name ?? 'a process'} (pid ${b.pid})${what ? `, part of ${what},` : ''}`
+  const cap = isWindows && capMB > 0
+    ? ` chaos-guardian's per-process cap is ${gbText(capMB * 1024 ** 2)}: past it the process's next allocation fails and it ends with an out-of-memory error, while the rest of the computer stays up.`
+    : ''
+  return `chaos-guardian: ${who} started by this session holds ${gbText(b.bytes)} of memory, far more than a normal test or build process. That is usually a leak: databases, browsers or servers a test opens and never closes (in-memory and wasm databases are outside the Node heap, so a heap cap does not stop them), caches that never empty, or growing arrays.${cap} Stop the run that owns it now (TaskStop for a background run) unless the user wants it, then find the leak or rerun with fewer workers. Tell the user what you found.`
+}
+
+/** The toast for the person. */
+export const bigToast = (b: Big, name: string | null) => `chaos-guardian: ${name ?? 'a process'} (pid ${b.pid}) in this session holds ${gbText(b.bytes)} of memory`
+
+/** An allocation the operating system refused (what a per-process cap causes), in Node, wasm, C++ or Python. */
+const OOM_ALLOC = /Array buffer allocation failed|Unable to grow instance memory|Fatal process out of memory|ERR_MEMORY_ALLOCATION_FAILED|std::bad_alloc|\bMemoryError\b|WebAssembly\.Memory\(\): could not allocate/
+/** Node's own heap limit (V8's old space), which no cap of chaos-guardian sets unless nodeMemoryCapMB is on. */
+const OOM_HEAP = /JavaScript heap out of memory|Reached heap limit/
+
+/** 'alloc' (a refused allocation), 'heap' (Node's heap limit) or null. */
+export const oomKind = (text: string): 'alloc' | 'heap' | null => (OOM_ALLOC.test(text) ? 'alloc' : OOM_HEAP.test(text) ? 'heap' : null)
+
+/** What Claude reads after a command whose output shows a process running out of memory. */
+export function oomText(kind: 'alloc' | 'heap', capMB: number, isWindows: boolean): string {
+  const where = kind === 'heap'
+    ? " at Node's heap limit (its default, or --max-old-space-size)"
+    : isWindows && capMB > 0
+      ? `, most likely at chaos-guardian's per-process cap (${gbText(capMB * 1024 ** 2)}), which stops one runaway process before it fills the computer's memory`
+      : ''
+  const raise = kind === 'alloc' && isWindows && capMB > 0
+    ? ' If the user needs more for this one run, they can raise processCapGB in /plugin › chaos-guardian settings (it applies at the next session start).'
+    : ''
+  return `chaos-guardian: a process in this command ran out of memory${where}. Running it again unchanged will fail the same way. Look for what grows without bound (databases, browsers or servers a test opens and never closes, caches, large arrays) and fix that, or run a smaller part.${raise}`
+}
+
 const CAPPED = /max[-_]old[-_]space[-_]size/
 
 /**

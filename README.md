@@ -29,7 +29,7 @@ chaos-guardian adds one row above the prompt in every session:
   or builds at once, they fight over the processor and all crawl. Pacing gives heavy commands a few slots (one per
   8 logical processors) and lets more run alongside while the CPU has room. A refused command carries on with
   other work, is told when it may run, and never waits more than 10 minutes.
-- **What was left behind.** With the guardian on, processes left by sessions that have ended are closed for you.
+- **What was left behind.** Processes left by sessions that have ended are closed for you.
   Heavy processes that sit idle under a live session are pointed out to you and to that session's Claude, and
   are closed only when you say so.
 
@@ -92,17 +92,21 @@ Settings live in `/config` under chaos-guardian:
 | **Longest wait (minutes)** | 10 | A command that has waited this long runs anyway; only memory at the warning line still holds it, 2 to 60. |
 | **Long hold (minutes)** | 15 | A heavy command running this long keeps running but no longer takes a slot, 5 to 120. |
 | **Let programs leave the session's job (Windows)** | off | On: programs may leave the counting job (0.3 behaviour). Turn on only if a program fails to start. |
-| **Heavy commands** | tests, builds, lint, `tsc`, `codex exec`, `git push` | The list that counts as heavy (see *Pacing*). |
+| **Heavy commands** | tests, builds, lint, `tsc`, `git push` | The list that counts as heavy (see *Pacing*). |
 | **Catch heavy work in scripts** | on | Reads a script a command runs for heavy commands; on Windows also notices a light command that turns heavy while it runs (see *Pacing*). |
 | **Background hold (minutes)** | 60 | How long a background heavy command may stay untracked before you are alerted (it keeps the slot until there is evidence it ended), 5 to 120. |
 | **Resume when the slot is free** | on | An idle session whose heavy command was refused gets a new turn when the slot frees. |
 | **Pacing memory limit (%)** | 80 | A heavy command does not start while committed memory (RAM + page file) is at or above this, 50 to 95. |
 | **Memory warning at (%)** | 90 | You and Claude are warned once per episode at this commit share, 60 to 99. |
 | **Node memory cap (MB)** | 0 (off) | Heavy Node commands get `--max-old-space-size` set to this, 1024 to 65536. |
+| **Big process warning (GB)** | 8 | You and the session's Claude are told when one process it started holds this much. 0 = off. |
+| **Per-process memory cap (GB, Windows)** | 16 | No single process of a session may commit more; it ends with an out-of-memory error instead. Never below the warning; needs **Count every process**; 0 = off; applies at the next session start. |
+| **Close a stopped run's leftovers** | on | Windows: closes what a stopped background command left running (see *What the guardian will and won't close*). Off: listed for Claude. |
+| **Close what ended sessions left** | on | Closes processes left by ended sessions after the orphan grace, also with the guardian off. |
 | **Crash log** | on | Keeps a log on disk of commands and edits for recovery after a crash (see *Crash log*). |
 | **Crash log detail** | commands | `full` adds the start of each prompt and the end of each command's output. |
 | **Crash log lines** | 1000 | Lines kept per session, 250 to 1000. |
-| **Guardian** | off | Turns on orphan cleanup and the idle-process report. The overload warning is always on. |
+| **Guardian** | off | Turns on the idle-process report. Orphan cleanup has its own setting; the overload warning is always on. |
 | **Tell Claude about idle processes** | on | With the guardian on, gives the session's Claude a short note when its own processes sit idle. |
 | **Orphan grace (minutes)** | 10 | How long a leftover process must stay before it is closed. |
 | **Idle after (minutes)** | 30 | No CPU (and on Windows no disk activity) for this long counts as idle. |
@@ -171,6 +175,19 @@ stops only for your decisions, or when its work is done.
   **Node memory cap** sets `NODE_OPTIONS=--max-old-space-size` for heavy Node commands; it caps each Node process
   (and each worker), not a whole run, and a run that needs more fails with an out-of-memory error instead of
   freezing the computer.
+- **One process too big.** A process a session started that holds **Big process warning** (8 GB) or more gets
+  a toast and a note for that session's Claude naming it and its run: usually a leak, such as databases or
+  browsers a test never closes. On Windows, with **Count every process**, the **Per-process memory cap** (16 GB)
+  stops any single process of the session at that size: its next allocation fails and it ends with an
+  out-of-memory error while everything else keeps running. Claude is told why such a command failed.
+- **Small runs go through.** One to five named test files with at most 2 workers
+  (`npx vitest run --maxWorkers=2 src/a.test.ts`, `jest -w 2`, `playwright test --workers=1`), or eslint on up to
+  20 named files, run even with the slots full or the CPU busy: at most as many at once as there are heavy slots,
+  and memory still holds them. No directories, globs or filter words.
+- **A waiting `git push` goes first** in the line, ahead of tests and builds that waited longer. It never stops a
+  command that is running.
+- **Refusals say what did not run.** When a refused command had other parts (an edit, then `tsc`), Claude is told
+  none of it ran and which parts to run alone. A sub-agent is told to return to its parent instead of polling.
 - **A crashed session can't block you.** A hold whose session has ended expires; `/pace` shows each hold and its
   age.
 - **You stay in charge.** `/pace allow` lets one command through now; `/pace off` stops pacing in this session.
@@ -216,7 +233,8 @@ session keeps a short log of what it ran:
   you work.
 - **After a crash:** the next session started in the same folder finds a log that did not end cleanly and whose
   Claude process is gone. Claude gets one short note (at most 1,200 characters, with your next request): when it
-  stopped, what was still running, the last steps and the log's path. You get a toast. Each crash is reported
+  stopped, what was still running (background runs too, whose output may be cut off), the last steps and the
+  log's path. You get a toast. Each crash is reported
   once.
 - **Lines:** `RUN`/`END` (command, exit, seconds; `[bg]` for background, `[agent …]` for sub-agents), `EDIT`
   (Write/Edit and the path), `PROMPT` (a marker only), `TURN-END`, `PACE` (refusals), `MEM` (commit share),
@@ -251,13 +269,17 @@ It closes **only** a process that meets every one of these, checked again a mome
 5. It has been left over for the whole grace period, seen in several measurements in a row.
 6. It is still the same process: same id, same start time, same program.
 
-**Stray test workers** (Windows, **Close stray test workers**, on) are the one other case. When a background
-command of this session is stopped (low memory, `TaskStop`), 30 seconds later chaos-guardian closes a process
-only if all of these hold: it was in that command's own shell tree (found by the command's text when it started:
-if two running commands could match, nothing is recorded), it runs a test runner's worker (a script under
-`node_modules/vitest`, `jest`, `jest-worker`, `tinypool`, `@playwright/test`, `playwright`, `mocha`, or
-`node --test`), no Claude process is above it, and it still has the same id and start time. Children first, never
-a tree. With the setting off they are listed for Claude instead.
+These orphans are closed by default (**Close what ended sessions left**, on), also with the guardian off; the
+guardian adds only the idle-process flags and notes. The overload warning is always on.
+
+**A stopped run's leftovers** (Windows, **Close a stopped run's leftovers**, on) are the one other case. When a
+background command of this session is stopped (low memory, `TaskStop`), 30 seconds later chaos-guardian closes a
+process only if all of these hold: it was in that command's own shell tree (found by the command's text when it
+started: if two running commands could match, nothing is recorded) or is a child of one of those processes, no
+Claude process is above it, its name is not on your *Never close* list (nor `conhost`), and it still has the same
+id and start time. That includes a driver script that restarts its workers (`node scripts/mutants.mjs`): parents
+are closed first, one process at a time (never a tree), in up to three passes, so a worker started meanwhile is
+found too. With the setting off they are listed for Claude instead.
 
 Anything else under a live session is closed only when you run `/guardian close <id>` in that session. It never runs
 as administrator, never closes a whole process tree at once, and never acts on files it can't fully trust: if

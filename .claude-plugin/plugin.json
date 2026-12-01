@@ -1,7 +1,7 @@
 {
   "name": "chaos-guardian",
-  "version": "0.5.2",
-  "description": "See how much CPU and memory each Claude Code session takes, let heavy commands (tests, builds) take turns across sessions so the computer is not overloaded, keep a crash log so the next session knows where work stopped, and, with the opt-in guardian, close processes that ended sessions left behind.",
+  "version": "0.6.0",
+  "description": "See how much CPU and memory each Claude Code session takes, let heavy commands (tests, builds) take turns across sessions so the computer is not overloaded, stop one runaway process before it fills memory, keep a crash log so the next session knows where work stopped, and close processes that ended sessions left behind.",
   "author": { "name": "SkillEra IO, LLC", "url": "https://skillera.io" },
   "license": "MIT",
   "types": "./types/index.d.ts",
@@ -76,7 +76,7 @@
       "type": "string",
       "title": "Heavy commands",
       "description": "Comma-separated commands that count as heavy, matched at the start of each part of a command line (npm/pnpm/yarn scripts by name, `npx` and paths ignored).",
-      "default": "vitest, jest, mocha, pytest, playwright test, npm test, npm run test, pnpm test, yarn test, bun test, cargo test, go test, dotnet test, mvn test, gradle test, gradlew test, stryker, node --test, npm run build, pnpm build, yarn build, next build, vite build, tsc, webpack, cargo build, dotnet build, mvn package, gradle build, gradlew build, docker build, docker buildx build, docker compose build, eslint, npm run lint, codex exec, git push"
+      "default": "vitest, jest, mocha, pytest, playwright test, npm test, npm run test, pnpm test, yarn test, bun test, cargo test, go test, dotnet test, mvn test, gradle test, gradlew test, stryker, node --test, npm run build, pnpm build, yarn build, next build, vite build, tsc, webpack, cargo build, dotnet build, mvn package, gradle build, gradlew build, docker build, docker buildx build, docker compose build, eslint, npm run lint, git push"
     },
     "catchScripts": {
       "type": "boolean",
@@ -92,8 +92,8 @@
     },
     "closeStrayTests": {
       "type": "boolean",
-      "title": "Close stray test workers",
-      "description": "Windows: when a background command of this session is stopped, close the test-runner workers (Vitest, Jest, Playwright, Mocha, node --test) it left running with no Claude process above them. Only that command's own processes, checked again just before closing. Off: they are listed for Claude instead.",
+      "title": "Close a stopped run's leftovers",
+      "description": "Windows: when a background command of this session is stopped, close the processes it left running with no Claude process above them (test workers and the scripts that start them, parents first, so nothing starts again). Only that command's own processes and their children, checked again just before closing; protected names are never closed. Off: they are listed for Claude instead.",
       "default": true
     },
     "backgroundHoldMinutes": {
@@ -126,6 +126,24 @@
       "description": "0 = off. Otherwise heavy Node commands (tests, builds, type checks) run with NODE_OPTIONS=--max-old-space-size set to this, 1024 to 65536. It caps each Node process, not a whole run.",
       "default": 0
     },
+    "processWarnGB": {
+      "type": "number",
+      "title": "Big process warning (GB)",
+      "description": "Tell you and the session's Claude when one process this session started holds this much memory (a leak usually: databases or browsers a test never closes). 0 = off.",
+      "default": 8
+    },
+    "processCapGB": {
+      "type": "number",
+      "title": "Per-process memory cap (GB, Windows)",
+      "description": "No single process of a session may commit more than this: past it its next allocation fails and that process ends with an out-of-memory error, while the rest of the computer stays up. Never below the warning size. Needs Count every process. 0 = off. Applies at the next session start.",
+      "default": 16
+    },
+    "closeOrphans": {
+      "type": "boolean",
+      "title": "Close what ended sessions left",
+      "description": "Close processes left behind by Claude sessions that have ended (MCP servers, dev servers, test workers), after the orphan grace, also with the guardian off. Protected names are never closed; every close is journaled.",
+      "default": true
+    },
     "crashLog": {
       "type": "boolean",
       "title": "Crash log",
@@ -147,7 +165,7 @@
     "guardian": {
       "type": "boolean",
       "title": "Guardian",
-      "description": "Close processes left behind by Claude sessions that have ended, flag idle heavy processes in live sessions, and warn when the computer stays over the threshold.",
+      "description": "Flag idle heavy processes in live sessions and warn when the computer stays over the threshold. Orphans of ended sessions are closed by their own setting.",
       "default": false
     },
     "tellClaude": {

@@ -11,11 +11,18 @@
 # a periodic process list cannot see. The keeper holds the job's only handle: a job lives only while a handle is
 # open, so the keeper stays for the session's life and ends when the root process ends.
 #
+# 0.6 (G1): <ProcessCapMB> > 0 sets one limit on the job, JOB_OBJECT_LIMIT_PROCESS_MEMORY: a member whose private
+# commit would pass it has that allocation refused (Node: "Array buffer allocation failed", wasm: "Unable to grow
+# instance memory"), so one runaway process fails alone instead of filling the computer's memory. It applies to every
+# member, the Claude process included. A failure to set it is reported as capErr; counting goes on without a cap.
+# <WarnMB> > 0: members whose private commit (PagefileUsage) is at least this are listed in `big`.
+#
 # Prints one JSON line every <everySec> seconds:
 #   { v: 1, t: "<FILETIME now>", cpu: "<100 ns, user + kernel, all members ever>", active: n, members: n, ws: bytes,
-#     assigned: n, failed: n, pids: [current member pids], unread: [members whose working set could not be read] }
+#     assigned: n, failed: n, pids: [current member pids], unread: [members whose working set could not be read],
+#     big: [{ pid, commit: bytes }] (largest first, at most 8), cap: MB set (0 = none), capErr: "<why>" when it failed }
 # On a failure before the first line: { v: 1, error: "<what>" }, exit code 1. Reads processes; changes nothing else.
-param([int]$RootPid, [string]$RootCreated, [int]$EverySec = 15, [int]$AllowBreakaway = 0)
+param([int]$RootPid, [string]$RootCreated, [int]$EverySec = 15, [int]$AllowBreakaway = 0, [int]$ProcessCapMB = 0, [int]$WarnMB = 0)
 $ErrorActionPreference = 'Stop'
 
 function Stop-Keeper([string]$why) {
@@ -59,6 +66,34 @@ public static class ChaosGuardianJob {
     ExtendedLimits info = new ExtendedLimits();
     info.Basic.LimitFlags = 0x00000800;
     return SetInformationJobObject(job, 9, ref info, Marshal.SizeOf(typeof(ExtendedLimits)));
+  }
+
+  // 0.6 (G1): JOB_OBJECT_LIMIT_PROCESS_MEMORY with the limit in bytes, keeping BREAKAWAY_OK when it was allowed (the
+  // flags are replaced as a whole, so both are set together).
+  public static bool CapProcessMemory(IntPtr job, ulong bytes, bool breakaway) {
+    ExtendedLimits info = new ExtendedLimits();
+    info.Basic.LimitFlags = 0x00000100 | (breakaway ? 0x00000800u : 0u);
+    info.ProcessMemoryLimit = new UIntPtr(bytes);
+    return SetInformationJobObject(job, 9, ref info, Marshal.SizeOf(typeof(ExtendedLimits)));
+  }
+
+  // 0.6 (G1): a member's private commit (PagefileUsage), checked to be in the job like MemberWorkingSet; -1 unread.
+  public static long MemberCommit(IntPtr job, int pid) {
+    IntPtr h = OpenProcess(0x1000, false, pid);
+    if (h == IntPtr.Zero) return -1;
+    try {
+      bool inJob;
+      if (!IsProcessInJob(h, job, out inJob) || !inJob) return -1;
+      // PROCESS_MEMORY_COUNTERS: cb, PageFaultCount, then 8 SIZE_T: PeakWorkingSetSize, WorkingSetSize,
+      // QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage, QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage,
+      // PagefileUsage (index 6), PeakPagefileUsage.
+      int ptr = IntPtr.Size;
+      byte[] c = new byte[8 + 8 * ptr];
+      BitConverter.GetBytes(c.Length).CopyTo(c, 0);
+      if (!K32GetProcessMemoryInfo(h, c, c.Length)) return -1;
+      int at = 8 + 6 * ptr;
+      return ptr == 8 ? (long)BitConverter.ToUInt64(c, at) : (long)BitConverter.ToUInt32(c, at);
+    } finally { CloseHandle(h); }
   }
 
   // A member's working set, read through one handle that is first checked to be in the job: a pid reused
@@ -111,6 +146,14 @@ $job = [ChaosGuardianJob]::CreateJobObjectW([IntPtr]::Zero, "Local\chaos-guardia
 if ($job -eq [IntPtr]::Zero) { Stop-Keeper "job not created ($([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
 # Opt-in (0.3 behaviour): set before anything joins.
 if ($AllowBreakaway -eq 1 -and -not [ChaosGuardianJob]::AllowBreakaway($job)) { [void][ChaosGuardianJob]::CloseHandle($job); Stop-Keeper "breakaway not allowed ($([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
+# 0.6 (G1): the per-process cap, set before anything joins. Counting matters more: a failure is reported, not fatal.
+$capSet = 0
+$capErr = $null
+if ($ProcessCapMB -gt 0) {
+  if ([ChaosGuardianJob]::CapProcessMemory($job, [uint64]$ProcessCapMB * 1MB, $AllowBreakaway -eq 1)) { $capSet = $ProcessCapMB }
+  else { $capErr = "cap not set ($([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
+}
+$warnBytes = [uint64]([Math]::Max(0, $WarnMB)) * 1MB
 $assigned = 0
 $failed = 0
 $rootIn = $false
@@ -142,6 +185,7 @@ while ($true) {
   $count = 0
   $pids = [System.Collections.Generic.List[int]]::new()
   $unread = [System.Collections.Generic.List[int]]::new()
+  $big = [System.Collections.Generic.List[object]]::new()
   # JOBOBJECT_BASIC_PROCESS_ID_LIST: NumberOfAssignedProcesses 0, NumberOfProcessIdsInList 4, then ULONG_PTR ids
   # (8 bytes in 64-bit PowerShell, 4 in 32-bit).
   if ([ChaosGuardianJob]::QueryInformationJobObject($job, 3, $list, $list.Length, [ref]$n)) {
@@ -152,8 +196,13 @@ while ($true) {
       $pids.Add($id)
       $one = [ChaosGuardianJob]::MemberWorkingSet($job, $id)
       if ($one -lt 0) { $unread.Add($id) } else { $ws += [uint64]$one }
+      if ($warnBytes -gt 0) {
+        $commit = [ChaosGuardianJob]::MemberCommit($job, $id)
+        if ($commit -ge 0 -and [uint64]$commit -ge $warnBytes) { $big.Add([pscustomobject]@{ pid = $id; commit = [uint64]$commit }) }
+      }
     }
   }
+  $bigOut = @($big | Sort-Object commit -Descending | Select-Object -First 8)
   # The computer's raw CPU counters, so pacing can tell the CPU now without a run of its own (one small read).
   $mIdle = $null
   $mStamp = $null
@@ -170,9 +219,10 @@ while ($true) {
     $cBytes = [string]$mem.CommittedBytes
     $cLimit = [string]$mem.CommitLimit
   } catch { }
-  $line = @{ v = 1; t = [string][DateTime]::UtcNow.ToFileTimeUtc(); cpu = [string]$cpu; active = [int]$active; members = [int]$count; ws = $ws; assigned = $assigned; failed = $failed; pids = @($pids); unread = @($unread); mIdle = $mIdle; mStamp = $mStamp; cBytes = $cBytes; cLimit = $cLimit }
+  $line = @{ v = 1; t = [string][DateTime]::UtcNow.ToFileTimeUtc(); cpu = [string]$cpu; active = [int]$active; members = [int]$count; ws = $ws; assigned = $assigned; failed = $failed; pids = @($pids); unread = @($unread); mIdle = $mIdle; mStamp = $mStamp; cBytes = $cBytes; cLimit = $cLimit; big = $bigOut; cap = $capSet }
+  if ($null -ne $capErr) { $line.capErr = $capErr }
   # A closed pipe (the session is gone) throws here and ends the keeper.
-  [Console]::Out.WriteLine(($line | ConvertTo-Json -Compress))
+  [Console]::Out.WriteLine(($line | ConvertTo-Json -Compress -Depth 4))
   [Console]::Out.Flush()
   Start-Sleep -Seconds $EverySec
 }

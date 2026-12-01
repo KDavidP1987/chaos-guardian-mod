@@ -130,6 +130,8 @@ export type Claim = {
   since?: number | null
   /** Let through by /pace allow. */
   allowed?: boolean
+  /** 0.6 (G3): a small run (a few named test files, ≤ 2 workers; eslint on a few files): weight 0, counted apart. */
+  small?: boolean
   /**
    * bg (0.3, C13 Q4): made by a sub-agent whose Bash result said `backgroundEndsWithFinalResponse`: the task ends
    * when that agent finishes, so the agent's end releases it.

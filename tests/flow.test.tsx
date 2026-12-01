@@ -125,9 +125,10 @@ test('job keeper: the band counts the job’s CPU, ended processes included, and
   push(keeper(100, T0))
   await $.session.start({ cwd: '/work/my-project', surface: 'terminal', isInteractive: true } as any)
   const args = spawned[0] ?? []
-  expect(String(args[args.length - 5]).endsWith('keeper-windows.ps1')).toBe(true)
-  // 0.4: the fifth argument is AllowBreakaway, off by default (Git Bash's children stay in the job).
-  expect(args.slice(-4)).toEqual(['100', ft(T0 - 60 * MIN), '15', '0'])
+  expect(String(args[args.length - 7]).endsWith('keeper-windows.ps1')).toBe(true)
+  // 0.4: the fifth argument is AllowBreakaway, off by default (Git Bash's children stay in the job). 0.6 (G1): then
+  // the per-process cap (16 GB) and the warning size (8 GB), in MB.
+  expect(args.slice(-6)).toEqual(['100', ft(T0 - 60 * MIN), '15', '0', '16384', '8192'])
   await clock.advance(1_000)
   await clock.advance(4 * MIN + 30_000)
   // Between the two samples the dev server (310) used no CPU, but the job counted 90 s: short commands that ended.
@@ -245,7 +246,7 @@ test('guardian: an ended session’s leftover is closed after the grace, never b
   expect(journal).toContain('"result":"closed"')
 })
 
-test('with the guardian off, nothing is ever sent to the closer', { options: { intervalMinutes: 2 } }, async ($, on) => {
+test('with the guardian off and closeOrphans off, nothing is ever sent to the closer', { options: { intervalMinutes: 2, closeOrphans: false } }, async ($, on) => {
   const files = new Map<string, string>()
   const calls: Call[] = []
   const clock = mock.clock(on, { now: T0 })

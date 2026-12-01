@@ -6,8 +6,8 @@
     {
       "name": "chaos-guardian",
       "source": "./",
-      "description": "See how much CPU and memory each Claude Code session takes, let heavy commands (tests, builds) take turns across sessions so the computer is not overloaded, keep a crash log so the next session knows where work stopped, and, with the opt-in guardian, close processes that ended sessions left behind.",
-      "version": "0.5.2",
+      "description": "See how much CPU and memory each Claude Code session takes, let heavy commands (tests, builds) take turns across sessions so the computer is not overloaded, stop one runaway process before it fills memory, keep a crash log so the next session knows where work stopped, and close processes that ended sessions left behind.",
+      "version": "0.6.0",
       "category": "productivity"
     }
   ]

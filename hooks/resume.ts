@@ -126,9 +126,10 @@ export function strayLine(strays: readonly Stray[], closed: boolean): string {
   const total = hit.reduce((s, x) => s + x.mem, 0)
   const list = hit.slice(0, 8).map(s => `${s.name} ${s.pid} (${gb(s.mem)})`).join(', ')
   const more = hit.length > 8 ? ` and ${hit.length - 8} more` : ''
+  // 0.6 (G2): the whole leftover tree (drivers too), not only test workers.
   return closed
-    ? `chaos-guardian closed ${hit.length} test worker process${hit.length > 1 ? 'es' : ''} the stopped command left running, ${gb(total)} in all: ${list}${more}.`
-    : `The stopped command left ${hit.length} test worker process${hit.length > 1 ? 'es' : ''} running, ${gb(total)} in all: ${list}${more}. End them before running it again (/guardian close <pid>, or Stop-Process -Id <pid>).`
+    ? `chaos-guardian closed ${hit.length} leftover process${hit.length > 1 ? 'es' : ''} the stopped command left running, ${gb(total)} in all: ${list}${more}.`
+    : `The stopped command left ${hit.length} process${hit.length > 1 ? 'es' : ''} running, ${gb(total)} in all: ${list}${more}. End them before running it again (/guardian close <pid>, or Stop-Process -Id <pid>).`
 }
 
 const what = (labels: readonly string[]) => (labels.length > 0 ? labels.map(l => `"${l}"`).join(', ') : 'a background command')

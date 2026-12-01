@@ -13,8 +13,8 @@ export const DEFAULT_HEAVY = [
   'npm run build', 'pnpm build', 'yarn build', 'next build', 'vite build', 'tsc', 'webpack', 'cargo build',
   'dotnet build', 'mvn package', 'gradle build', 'gradlew build', 'docker build', 'docker buildx build',
   'docker compose build', 'eslint', 'npm run lint',
-  // others
-  'codex exec', 'git push',
+  // others (0.6, G8: `codex exec` is light by default; it mostly waits on the network)
+  'git push',
 ].join(', ')
 
 export type Shell = 'bash' | 'powershell'
@@ -486,6 +486,147 @@ export function workerHint(command: string, shell: Shell, phrase: string, cores:
   return null
 }
 
+// ── small runs (0.6, G3) ────────────────────────────────────────────────────────────────────────────────────────
+
+/** An explicit test file: `.test.` or `.spec.` before a JS/TS extension. */
+const TEST_FILE = /\.(test|spec)\.[cm]?[jt]sx?$/i
+const GLOB_CHARS = /[*?[\]{}]/
+/** At most this many test files, or lint files, make a small run. */
+export const SMALL_TEST_FILES = 5
+export const SMALL_LINT_FILES = 20
+/** Runner options whose value is the next word (so it is not read as a file). Unknown options count as flags. */
+const RUNNER_VALUE_OPTS = new Set([
+  '-t', '--testNamePattern', '--reporter', '--project', '--config', '-c', '--grep', '-g', '--grep-invert', '--pool',
+  '--environment', '--testTimeout', '--timeout', '--outputFile', '--root', '-r', '--dir', '--mode', '--shard',
+  '--retries', '--repeat-each', '--max-failures', '--rootDir', '--browser',
+])
+const LINT_VALUE_OPTS = new Set([
+  '-c', '--config', '--max-warnings', '-f', '--format', '--rule', '--ext', '-o', '--output-file', '--cache-location',
+  '--ignore-path', '--parser', '--parser-options', '--plugin', '--resolve-plugins-relative-to', '--env', '--global',
+  '--rulesdir', '--ignore-pattern', '--stdin-filename', '--cache-strategy',
+])
+const ONE_WORKER_FLAGS = new Set(['--runInBand', '-i', '--no-file-parallelism', '--poolOptions.threads.singleThread', '--poolOptions.forks.singleFork'])
+const WORKER_VALUE_OPTS = new Set(['--maxWorkers', '--max-workers', '--workers', '--poolOptions.threads.maxThreads', '--poolOptions.forks.maxForks', '-w', '-j'])
+
+/**
+ * The words without redirections, which the segmenter keeps: `2>&1`, `>out.txt`, `*>$null` go alone; a bare `>`,
+ * `2>>` or `<` takes the next word (its target) with it.
+ */
+export function withoutRedirects(words: readonly string[]): string[] {
+  const out: string[] = []
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!
+    if (/^(\d|&|\*)?(>>?|<)$/.test(w)) {
+      i++
+      continue
+    }
+    if (/^(\d|&|\*)?(>>?|<)\S/.test(w)) continue
+    out.push(w)
+  }
+  return out
+}
+
+/** A test runner's words (after its phrase) are small: 1–5 explicit test files and a worker cap of at most 2. */
+function smallTestRun(after: readonly string[], phrase: string): boolean {
+  let files = 0
+  let workers: number | null = null
+  let first = true
+  for (let i = 0; i < after.length; i++) {
+    const w = after[i]!
+    if (w === '--') continue
+    if (w.startsWith('-')) {
+      const eq = w.indexOf('=')
+      const name = eq > 0 ? w.slice(0, eq) : w
+      // `-w` is jest's worker count but vitest's --watch; `-j` is playwright's only; `-i` is jest's run-in-band.
+      const isShortFor = (short: string, runner: string) => name !== short || phrase === runner
+      if (ONE_WORKER_FLAGS.has(name) && eq < 0 && isShortFor('-i', 'jest')) workers = 1
+      else if (WORKER_VALUE_OPTS.has(name) && isShortFor('-w', 'jest') && isShortFor('-j', 'playwright test')) {
+        const v = eq > 0 ? w.slice(eq + 1) : after[++i]
+        const n = /^\d+$/.test(v ?? '') ? Number(v) : NaN
+        workers = Number.isInteger(n) && n >= 1 ? n : Infinity
+      } else if (RUNNER_VALUE_OPTS.has(name) && eq < 0) i++
+      continue
+    }
+    // `vitest run a.test.ts`: the subcommand is not a file.
+    if (first && phrase === 'vitest' && w === 'run') {
+      first = false
+      continue
+    }
+    first = false
+    if (!TEST_FILE.test(w) || GLOB_CHARS.test(w)) return false
+    files++
+  }
+  return files >= 1 && files <= SMALL_TEST_FILES && workers !== null && workers <= 2
+}
+
+const LINT_FILE = /[^\\/.]\.(?:[cm]?[jt]sx?|vue|svelte|astro|json|jsonc|md|mdx|ya?ml|html|css)$/i
+
+/** eslint's words (after its phrase) are small: 1–20 explicit files with an extension, no `.`, directory or glob. */
+function smallLint(after: readonly string[]): boolean {
+  let files = 0
+  for (let i = 0; i < after.length; i++) {
+    const w = after[i]!
+    if (w === '--') continue
+    if (w.startsWith('-')) {
+      if (LINT_VALUE_OPTS.has(w)) i++
+      continue
+    }
+    // Only a source file name: a known extension after a real name (Codex r3 #6: `fixtures.d` may be a directory).
+    if (GLOB_CHARS.test(w) || /[\\/]$/.test(w) || !LINT_FILE.test(w)) return false
+    files++
+  }
+  return files >= 1 && files <= SMALL_LINT_FILES
+}
+
+/**
+ * 0.6 (G3): a command whose every heavy part is small (one or a few named test files with ≤ 2 workers, or eslint on a
+ * short file list). It then skips the slots and the CPU limit; only memory can hold it. False when nothing is heavy.
+ */
+export function smallRun(command: string, shell: Shell, phrases: string[][], depth = 0): boolean {
+  if (depth > 3 || typeof command !== 'string' || command.length === 0) return false
+  let heavyParts = 0
+  for (const seg of segments(command.slice(0, 20_000), shell)) {
+    const cw = commandWords(seg)
+    if (cw === null) continue
+    if ('inner' in cw) {
+      if (heavyPhrase(cw.inner, cw.shell, phrases, depth + 1) === null) continue
+      if (!smallRun(cw.inner, cw.shell, phrases, depth + 1)) return false
+      heavyParts++
+      continue
+    }
+    const p = matchWords(cw.words, phrases)
+    if (p === null) continue
+    const after = withoutRedirects(cw.words.slice(p.split(' ').length))
+    const ok = p === 'vitest' || p === 'jest' || p === 'playwright test' ? smallTestRun(after, p) : p === 'eslint' ? smallLint(after) : false
+    if (!ok) return false
+    heavyParts++
+  }
+  return heavyParts > 0
+}
+
+/** 0.6 (G4): the parts of a command other than its heavy ones, as short texts (setup like `cd` and `echo` left out). */
+export function otherParts(command: string, shell: Shell, phrases: string[][], max = 3): string[] {
+  const out: string[] = []
+  for (const seg of segments(command.slice(0, 20_000), shell)) {
+    const cw = commandWords(seg)
+    if (cw === null) continue
+    const heavy = 'inner' in cw ? heavyPhrase(cw.inner, cw.shell, phrases, 1) !== null : matchWords(cw.words, phrases) !== null
+    if (heavy || seg.length === 0 || /^(cd|pushd|popd|echo|printf|true|:|set|export|Set-Location|Write-Host|Write-Output)$/i.test(seg[0]!)) continue
+    const text = seg.join(' ')
+    out.push(text.length > 60 ? `${text.slice(0, 59)}…` : text)
+    if (out.length >= max) break
+  }
+  return out
+}
+
+/** 0.6 (G4): what the refusal adds when the command had other parts, which did not run either. */
+export function otherPartsText(parts: readonly string[]): string {
+  return parts.length === 0 ? '' : ` Nothing in this command ran, including ${parts.map(p => `\`${p}\``).join(', ')}; run those on their own now.`
+}
+
+/** 0.6 (G4): a sub-agent's refusal: the free-slot notice reaches its parent, never the sub-agent. */
+export const SUBAGENT_WAIT = 'You are a sub-agent: do not sleep, poll or loop until it can run. Finish what needs no heavy command, then return to your parent and say this step waits for a heavy slot; the parent session is told when it is free.'
+
 // ── claims (P2, K1–K3, O2) ──────────────────────────────────────────────────────────────────────────────────────
 
 export const TICK_MS = 30_000
@@ -639,6 +780,7 @@ function asClaim(v: unknown, at: number): Claim | null {
     if (x !== undefined && x !== null && !isTime(x, at)) return null
   }
   if (c.allowed !== undefined && typeof c.allowed !== 'boolean') return null
+  if (c.small !== undefined && typeof c.small !== 'boolean') return null
   if (c.endsWithAgent !== undefined && typeof c.endsWithAgent !== 'boolean') return null
   if (c.offerId !== undefined && (typeof c.offerId !== 'string' || !ID.test(c.offerId))) return null
   if (c.offer !== undefined && c.offer !== 'sending' && c.offer !== 'sent' && c.offer !== 'quiet') return null
@@ -728,11 +870,15 @@ export function holders(files: SeenFile[], me: string, at: number, cfg: PaceConf
     for (const c of s.file.claims) {
       if (!holds(c, s.isOwnerLive, at, cfg, check, os)) continue
       const long = isLongHold(c, at, cfg)
-      out.push({ sessionId: s.file.sessionId, mine: s.file.sessionId === me, project: s.project, claim: c, weight: long ? 0 : 1, ...(long ? { long } : {}) })
+      // 0.6 (G3): a small run never fills a slot; smallCount bounds how many run at once.
+      out.push({ sessionId: s.file.sessionId, mine: s.file.sessionId === me, project: s.project, claim: c, weight: long || c.small === true ? 0 : 1, ...(long ? { long } : {}) })
     }
   }
   return out
 }
+
+/** 0.6 (G3): small runs holding now, across every session (wait tickets never count). */
+export const smallCount = (hs: readonly Holder[]) => hs.filter(h => h.claim !== null && h.claim.small === true && h.claim.kind !== 'wait').length
 
 /** Live wait tickets of other sessions, and of other agents of this one, oldest first, for one view of the line. */
 export function waiters(files: SeenFile[], at: number, view: LineView = 'admission'): { sessionId: string; project: string; claim: Claim }[] {
@@ -741,8 +887,12 @@ export function waiters(files: SeenFile[], at: number, view: LineView = 'admissi
     if (s.file === 'unreadable') continue
     for (const c of s.file.claims) if (waits(c, s.isOwnerLive, at, view, s.ownerIdleSince ?? null)) out.push({ sessionId: s.file.sessionId, project: s.project, claim: c })
   }
-  return out.sort((a, b) => (a.claim.since ?? a.claim.claimAt) - (b.claim.since ?? b.claim.claimAt) || a.sessionId.localeCompare(b.sessionId) || a.claim.id.localeCompare(b.claim.id))
+  // 0.6 (G7): a waiting git push goes first (a pre-push gate holds a whole lane), then the oldest.
+  return out.sort((a, b) => isPush(b.claim.phrase) - isPush(a.claim.phrase) || (a.claim.since ?? a.claim.claimAt) - (b.claim.since ?? b.claim.claimAt) || a.sessionId.localeCompare(b.sessionId) || a.claim.id.localeCompare(b.claim.id))
 }
+
+/** 0.6 (G7): 1 for the phrase that goes first in the line. */
+export const isPush = (phrase: string) => (phrase === 'git push' ? 1 : 0)
 
 /** The order in which claims hold the slots: claimAt, then sessionId, then id (P2 step 4). */
 export function rankOf(hs: Holder[], sessionId: string, id: string): number {
@@ -758,13 +908,15 @@ export function rankOf(hs: Holder[], sessionId: string, id: string): number {
 export type Precheck = { ok: true } | { ok: false; why: 'slot' | 'queue'; holders: Holder[]; ahead: number }
 
 /** Files only, before any claim is written: the slots are full, or an older waiter of someone else is in line. */
-export function precheck(files: SeenFile[], me: string, agent: string | null, at: number, cfg: PaceConfig, check: KeyCheck, os: 'windows' | 'macos'): Precheck {
+export function precheck(files: SeenFile[], me: string, agent: string | null, at: number, cfg: PaceConfig, check: KeyCheck, os: 'windows' | 'macos', phrase = ''): Precheck {
   const hs = holders(files, me, at, cfg, check, os)
   const used = hs.reduce((s, h) => s + h.weight, 0)
   if (used >= cfg.heavySlots) return { ok: false, why: 'slot', holders: hs, ahead: 0 }
   const queue = waiters(files, at)
   const mineAt = queue.findIndex(w => w.sessionId === me && w.claim.agent === agent)
-  const ahead = mineAt < 0 ? queue.length : mineAt
+  // 0.6 (G7): a push with no ticket yet stands behind the waiting pushes only.
+  const pushTicketless = isPush(phrase) === 1 && (mineAt < 0 || isPush(queue[mineAt]!.claim.phrase) === 0)
+  const ahead = pushTicketless ? queue.filter(w => isPush(w.claim.phrase) === 1).length : mineAt < 0 ? queue.length : mineAt
   // Free slots go to the oldest waiters first: only as many as are ahead of this caller can be taken by them.
   if (ahead > 0 && ahead >= cfg.heavySlots - used) return { ok: false, why: 'queue', holders: hs, ahead }
   return { ok: true }
@@ -802,10 +954,14 @@ export const RESUMES = ' If you end your turn, this session is resumed automatic
 /** The text after a refusal: never poll; with `resumes`, it also says the session will be woken (K7). */
 export const dontPoll = (resumes: boolean) => DONT_POLL + (resumes ? RESUMES : '')
 
-export function refusalText(phrase: string, reason: string, heavySlots: number, resumes = false, maxWaitMs?: number): string {
+/** 0.6 (G3): the small form that goes through the slots and the CPU limit (only memory holds it). */
+export const SMALL_FORM = 'One or a few named test files with at most 2 workers (for example `npx vitest run --maxWorkers=2 path/to/x.test.ts`), or eslint on up to 20 named files, runs even now.'
+
+export function refusalText(phrase: string, reason: string, heavySlots: number, resumes = false, maxWaitMs?: number, smallGoes = false): string {
   const limit = heavySlots === 1 ? 'only 1 heavy command runs at a time on this computer' : `only ${heavySlots} heavy commands run at once on this computer`
   const cap = maxWaitMs !== undefined && maxWaitMs > 0 ? ` It waits at most ${Math.round(maxWaitMs / 60_000)} min, unless memory is near full; then it may run.` : ''
-  return `chaos-guardian pacing: ${phrase} was not started. ${reason}, and ${limit}.${cap} You can also run a smaller part (one test file) later. If it cannot wait, tell the user; they can type /pace allow to let your next heavy command through. ${dontPoll(resumes)}`
+  const smaller = smallGoes ? ` ${SMALL_FORM}` : ' You can also run a smaller part (one test file) later.'
+  return `chaos-guardian pacing: ${phrase} was not started. ${reason}, and ${limit}.${cap}${smaller} If it cannot wait, tell the user; they can type /pace allow to let your next heavy command through. ${dontPoll(resumes)}`
 }
 
 /** 0.4: the note Claude reads when a command ran past full slots, so it knows why it was let through. */

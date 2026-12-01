@@ -233,6 +233,10 @@ export type KeeperReading = {
   /** The computer's committed bytes and commit limit (0.3 keepers, C5); null when absent or unread. */
   cBytes?: string | null
   cLimit?: string | null
+  /** 0.6 (G1): members at or over the warning size (private commit, bytes), the cap set in MB, and why it failed. */
+  big?: { pid: number; commit: number }[]
+  cap?: number
+  capErr?: string | null
 }
 
 /** A keeper line, `{ error }` when it says why it stopped, or null for anything else. */
@@ -250,9 +254,17 @@ export function parseKeeper(line: string): KeeperReading | { error: string } | n
     const unread = o.unread === undefined ? [] : o.unread
     if (!isPids(unread)) return null
     const counter = (x: unknown) => (isTicks(x) ? x : null)
+    // 0.6 (G1): big members and the cap; absent from older keepers. A malformed entry is dropped, not the line.
+    const big = Array.isArray(o.big)
+      ? (o.big as unknown[]).slice(0, 8).flatMap(b => {
+          const e = b as { pid?: unknown; commit?: unknown } | null
+          return e !== null && typeof e === 'object' && Number.isInteger(e.pid) && (e.pid as number) > 0 && isNonNeg(e.commit) ? [{ pid: e.pid as number, commit: e.commit as number }] : []
+        })
+      : []
     return {
       t: o.t, cpu: o.cpu, active: o.active, members: o.members, ws: o.ws as number, assigned: o.assigned, failed: o.failed, pids: o.pids, unread,
       mIdle: counter(o.mIdle), mStamp: counter(o.mStamp), cBytes: counter(o.cBytes), cLimit: counter(o.cLimit),
+      big, cap: isCount(o.cap) ? o.cap : 0, capErr: typeof o.capErr === 'string' ? o.capErr.slice(0, 120) : null,
     }
   } catch {
     return null

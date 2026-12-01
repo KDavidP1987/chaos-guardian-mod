@@ -16,15 +16,16 @@ import {
   waiters, waits, bypass, bypassNote, defaultSlots, HEADROOM_CPU, LONG_HOLD_MS, MAX_WAIT_MS,
   LIGHT_BG_MAX_MS, lightExpired, lightOverByAgentEnd, lightOverByNotice, lightOverByStopList,
   clipPhrase, holderLoadText, offerable, offerLabel, RETRY_QUIET_MS, waitedBecause, whyOf, workerHint,
-  blameHolder, fairShare,
+  blameHolder, fairShare, otherParts, otherPartsText, smallCount, smallRun, SUBAGENT_WAIT,
 } from './pacing'
 import type { Bypass, Holder, KeyCheck, LightCall, PaceConfig, SeenFile, Shell, StopTask, WaitWhy } from './pacing'
 import { heavyInPackage, heavyInScript, SCRIPT_MAX_BYTES, scriptPaths, scriptRuns } from './scripts'
 import type { ScriptKind } from './scripts'
 import {
   capCommand, exitCodeOf, isCommitClear, isCommitHigh, isSpawnFailure, keeperCommit, parseMemNowMac, parseMemNowWindows, spawnFailureText, topUsers,
-  warnStep,
+  warnStep, bigText, bigToast, bigToTell, oomKind, oomText, processSizes,
 } from './memguard'
+import type { Big } from './memguard'
 import {
   LOG_NAME, OUT_LINES, SCAN_UNITS, clip, exitOf, isClean, isCrash, lineOf, mask, parseHeader, parseLog, parseLogName,
   pruneNames, pushOut, pushRing, recoveryNote, render, slugOf, tagRuns, tailOf,
@@ -77,6 +78,17 @@ const S = {
   showIo: false,
   showOthers: false,
   guardian: false,
+  /** 0.6 (G6): close orphans of ended sessions without the guardian. */
+  closeOrphans: true,
+  /** 0.6 (G1): one process's size that is told (bytes; 0 = off), and the per-process cap on Windows (MB; 0 = off). */
+  processWarnBytes: 8 * 1024 ** 3,
+  processCapMB: 16 * 1024,
+  /** 0.6 (G1): pids (or sampled keys) already told as too big, forgotten when they leave. */
+  bigTold: new Set<string>(),
+  oomToldAt: 0,
+  capErrLogged: false,
+  /** 0.6 (G1): the per-process cap the running keeper reports as set, in MB; 0 without one. */
+  capActiveMB: 0,
   tellClaude: true,
   cfg: { orphanGraceMs: 600_000, idleMs: 1_800_000, idleMemBytes: 300 * 1024 ** 2, threshold: 90, sustainedMs: 600_000, protectedNames: [] } as GuardianConfig,
   generation: 0,
@@ -415,7 +427,9 @@ function startKeeper($: Engine) {
   void (async () => {
     let buffer = ''
     try {
-      const child = $.process.spawn({ argv: [...argv('keeper-windows.ps1'), String(root.pid), root.created, String(KEEPER_EVERY_SEC), S.allowBreakaway ? '1' : '0'] })
+      // 0.6 (G1): the per-process cap and the warning size, in MB (0 = off).
+      const warnMB = String(Math.round(S.processWarnBytes / 1024 ** 2))
+      const child = $.process.spawn({ argv: [...argv('keeper-windows.ps1'), String(root.pid), root.created, String(KEEPER_EVERY_SEC), S.allowBreakaway ? '1' : '0', String(S.processCapMB), warnMB] })
       for await (const chunk of child) {
         if (chunk.stream !== 'stdout') continue
         buffer += chunk.text
@@ -433,6 +447,14 @@ function startKeeper($: Engine) {
           S.keeper = { reading: got, gotAt: await $.clock.now() }
           S.keeperHistory = [...S.keeperHistory, got].slice(-KEEPER_HISTORY)
           S.keeperState = 'running'
+          // The cap the job really has (Codex r3 #3): 0 when the keeper could not set it.
+          S.capActiveMB = got.capErr ? 0 : (got.cap ?? 0)
+          if (got.capErr && !S.capErrLogged) {
+            S.capErrLogged = true
+            logLine($, `MEM per-process cap: ${got.capErr}`)
+          }
+          const bigs = (got.big ?? []).filter(b => b.pid !== S.root?.pid)
+          void bigCheck($, bigs.map(b => ({ key: String(b.pid), pid: b.pid, bytes: b.commit })), new Set(got.pids.map(String))).catch(() => undefined)
         }
       }
     } catch {
@@ -442,6 +464,38 @@ function startKeeper($: Engine) {
     S.keeper = null
     S.keeperHistory = []
   })()
+}
+
+/** 0.6 (G1): the per-process cap in force now, in MB: only what a running keeper reports it set (Codex r3 #3). */
+const capNow = () => (S.isWindows && S.keeperState === 'running' ? S.capActiveMB : 0)
+
+/**
+ * 0.6 (G1): one process of this session too big. Each is told once while it lives: a toast for the person and a note
+ * for this session's Claude naming it and the run it belongs to; an idle session with that run in the background is
+ * woken (the memory-warning wake). `live` is every key still present, so a process that left can be told again.
+ */
+async function bigCheck($: Engine, bigs: Big[], live: Set<string>) {
+  const step = bigToTell(bigs, live, S.bigTold, S.processWarnBytes)
+  S.bigTold = step.told
+  if (step.tell.length === 0) return
+  const at = await $.clock.now()
+  const procs = (await procTable($, at).catch(() => null)) ?? []
+  for (const b of step.tell.slice(0, 2)) {
+    const p = procs.find(x => x.pid === b.pid)
+    const name = p?.name ?? null
+    // The run it belongs to: a heavy claim whose recorded processes include it.
+    const owner = S.mine.find(c => c.kind !== 'wait' && [...(c.keys ?? []), ...(c.taskKeys ?? [])].some(k => k.startsWith(`${b.pid}@`)))
+    const what = owner ? `${owner.kind === 'bg' ? 'the background run' : 'the run'} \`${owner.phrase}\`` : null
+    logLine($, `MEM big ${name ?? '?'} pid ${b.pid} ${Math.round(b.bytes / 1024 ** 2)} MB${owner ? ` (${owner.phrase})` : ''}`)
+    if (S.isInteractive) $.ui.toast(bigToast(b, name))
+    if (!S.tellClaude) continue
+    const text = bigText(b, name, what, capNow(), S.isWindows)
+    if (owner?.kind === 'bg' && S.resumeWhenFree && S.isInteractive && S.record?.busy === false) {
+      S.resume.memwarn = { text: S.resume.memwarn ? `${S.resume.memwarn.text}\n\n${text}` : text }
+      continue
+    }
+    await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } }).catch(() => undefined)
+  }
 }
 
 /** The keeper's reading when fresh, else null. */
@@ -532,10 +586,15 @@ async function sample($: Engine, at: number, mayClose: boolean) {
   S.lastCost = { wallMs: got.wallMs, at }
   const slots = await readSlots($, at)
   let due: ReturnType<typeof findOrphans>['due'] = []
-  if (S.guardian) {
+  // 0.6 (G6): orphans of ended sessions are closed by default (closeOrphans); idle flags stay with the guardian.
+  if (S.guardian || S.closeOrphans) {
     const o = findOrphans(snap, slots, got.raw.claude, S.cfg, at)
     snap.orphans = o.orphans
     due = o.due
+  } else {
+    snap.orphans = {}
+  }
+  if (S.guardian) {
     for (const s of slots) {
       if (isSlotEnded(s, at) || s.rootPid === null || s.rootCreated === null) continue
       const root = snap.procs.find(p => p.pid === s.rootPid && p.created === s.rootCreated)
@@ -543,8 +602,6 @@ async function sample($: Engine, at: number, mayClose: boolean) {
       const flags = findIdle(treeOf(snap.procs, root), root, got.raw.claude, S.cfg, at)
       if (flags.length > 0) snap.flags[s.sessionId] = flags
     }
-  } else {
-    snap.orphans = {}
   }
   const sus = sustained(snap.history, at, S.intervalMs, S.cfg)
   if (sus.cpu || sus.mem) {
@@ -619,6 +676,12 @@ async function consume($: Engine, at: number) {
     await update($, loadAtom, () => load)
     await update($, averageAtom, (a: Average | null) => addToAverage(a, load, snap.intervalMs))
     S.record = { ...S.record, tree: tree.map(keyOf), load }
+    // 0.6 (G1): without a running keeper (macOS, or the keeper off), one too-big process is found here, at each
+    // sample, from its resident size.
+    if (!(S.isWindows && S.keeperState === 'running')) {
+      const kids = tree.filter(p => p.pid !== S.root?.pid)
+      void bigCheck($, kids.map(p => ({ key: keyOf(p), pid: p.pid, bytes: p.mem })), new Set(kids.map(keyOf))).catch(() => undefined)
+    }
   }
   const mine = snap.flags[S.record.sessionId] ?? []
   await update($, flagsAtom, () => mine)
@@ -1059,8 +1122,27 @@ async function spawnFailureNote($: Engine, ran: { deny?: unknown; text?: unknown
     .catch(() => undefined)
 }
 
+/**
+ * 0.6 (G1): a command whose output shows a process running out of memory gets one note, at most every 2 minutes, so
+ * Claude does not rerun it unchanged. Never changes the result.
+ */
+async function oomNote($: Engine, ran: { deny?: unknown; text?: unknown; isError?: unknown }) {
+  if (!S.tellClaude || ran.deny !== undefined || typeof ran.text !== 'string') return
+  // Only a failed command: a grep through old logs that prints these words is not one.
+  if (ran.isError !== true && !/^Exit code (?!0\b)-?\d+/m.test(ran.text)) return
+  const kind = oomKind(ran.text.slice(-200_000))
+  if (kind === null) return
+  const at = await $.clock.now()
+  if (at - S.oomToldAt < 2 * 60_000) return
+  S.oomToldAt = at
+  logLine($, `MEM out of memory (${kind})`)
+  await $.session
+    .append({ message: { type: 'user', content: [{ type: 'text', text: oomText(kind, capNow(), S.isWindows) }] } })
+    .catch(() => undefined)
+}
+
 /** The refusal the model reads; a repeat for the same agent within 2 minutes is one short line (D8). */
-async function refuse($: Engine, phrase: string, agent: string | null, reason: string, at: number, detail?: string): Promise<{ deny: string }> {
+async function refuse($: Engine, phrase: string, agent: string | null, reason: string, at: number, detail?: string, smallGoes = true): Promise<{ deny: string }> {
   const key = agent ?? 'main'
   const last = S.lastRefusal.get(key) ?? 0
   S.lastRefusal.set(key, at)
@@ -1073,14 +1155,16 @@ async function refuse($: Engine, phrase: string, agent: string | null, reason: s
   const resumes = S.resumeWhenFree && S.isInteractive && agent === null
   // 0.5 (F1): who uses the CPU, in the text Claude reads only (not the toast, band or log).
   const more = detail ? ` ${detail}` : ''
-  if (at - last < 2 * 60_000) return { deny: `chaos-guardian pacing: ${phrase} still waits (${reason}).${more} ${dontPoll(resumes)}` }
-  return { deny: `${refusalText(phrase, reason, S.pace.heavySlots, resumes, S.pace.maxWaitMs)}${more}` }
+  // 0.6 (G4): a sub-agent is never told the slot is free (its parent is): it must return instead of polling.
+  const sub = agent !== null ? ` ${SUBAGENT_WAIT}` : ''
+  if (at - last < 2 * 60_000) return { deny: `chaos-guardian pacing: ${phrase} still waits (${reason}).${more} ${dontPoll(resumes)}${sub}` }
+  return { deny: `${refusalText(phrase, reason, S.pace.heavySlots, resumes, S.pace.maxWaitMs, smallGoes)}${more}${sub}` }
 }
 
 type Admission = { id: string; note?: string } | { deny: string }
 
 /** Decides one heavy call (P2, D5, D7): precheck → claim → confirm and rank → CPU. Runs in the session's queue. */
-function admit($: Engine, phrase: string, agent: string | null, timeoutMs: number): Promise<Admission> {
+function admit($: Engine, phrase: string, agent: string | null, timeoutMs: number, small = false): Promise<Admission> {
   return enqueue(async () => {
     let at = await $.clock.now()
     if (at < S.readyAt) {
@@ -1100,7 +1184,7 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
         && at - (w.since ?? w.claimAt) < (S.pace.maxWaitMs ?? Infinity)) {
         logLine($, `PACE refused-repeat ${phrase}${agent ? ` [agent ${agent.slice(0, 8)}]` : ''}`)
         const resumes = S.resumeWhenFree && S.isInteractive && agent === null
-        return { deny: `chaos-guardian pacing: ${phrase} still waits (refused ${Math.max(1, Math.round((at - last) / 1000))} s ago; no new check is made within 2 minutes). ${dontPoll(resumes)}` }
+        return { deny: `chaos-guardian pacing: ${phrase} still waits (refused ${Math.max(1, Math.round((at - last) / 1000))} s ago; no new check is made within 2 minutes). ${dontPoll(resumes)}${agent !== null ? ` ${SUBAGENT_WAIT}` : ''}` }
       }
     }
     const me = S.record.sessionId
@@ -1116,6 +1200,45 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
     S.mine = S.mine.filter(c => c.kind !== 'wait' || at <= c.deadline)
     if (S.mine.filter(c => c.kind !== 'wait' || c.agent !== agent).length >= CLAIM_CAP) {
       return refuse($, phrase, agent, `This session already has ${CLAIM_CAP} heavy commands running or waiting`, at)
+    }
+    // 0.6 (G3): a small run (a few named test files with ≤ 2 workers, eslint on a few files) takes a weight-0 claim:
+    // no slot, no CPU limit. Only memory at the pacing limit holds it (with a wait ticket, like any memory refusal),
+    // and at most `heavySlots` small runs go at once on the computer; past that it is admitted like any heavy run.
+    if (small && S.allowUntil < at) {
+      const commit = await memNow($, at)
+      if (isCommitHigh(commit, S.commitLimit)) {
+        addWait(phrase, agent, at, 'mem', commit!)
+        S.commitHeld = true
+        await save($)
+        return refuse($, phrase, agent, `The computer's memory is ${Math.round(commit!)}% committed (pacing limit ${S.commitLimit}%; RAM + page file). Small runs wait too until it falls`, at, undefined, false)
+      }
+      const os0 = osName()
+      const seen = async (t: number) => holders(await seenFiles($, t), me, t, S.pace, await keyCheck($, t), os0)
+      const before = await seen(at)
+      if (!before.some(h => h.claim === null) && smallCount(before) < S.pace.heavySlots) {
+        const c: Claim = { ...newClaim('fg', phrase, agent, at, deadline(at)), small: true }
+        S.mine = [...S.mine, c]
+        if (!(await save($))) {
+          S.mine = S.mine.filter(x => x.id !== c.id)
+          return refuse($, phrase, agent, 'pacing could not record its claim (storage); the user can type /pace off', at)
+        }
+        // Two sessions may have counted at the same moment: the oldest `heavySlots` small claims keep theirs.
+        const at2 = await $.clock.now()
+        const smalls = (await seen(at2)).filter(h => h.claim?.small === true && h.claim.kind !== 'wait')
+          .sort((a, b) => a.claim!.claimAt - b.claim!.claimAt || a.sessionId.localeCompare(b.sessionId) || a.claim!.id.localeCompare(b.claim!.id))
+        // A claim missing from the re-read (a read or merge failure) is never confirmed (Codex r3 #2).
+        const place = smalls.findIndex(h => h.mine && h.claim!.id === c.id)
+        if (place >= 0 && place < S.pace.heavySlots) {
+          if (dropWait(agent)) await save($)
+          S.lastRefusal.delete(agent ?? 'main')
+          S.recentRefusal.delete(`${agent ?? 'main'}|${phrase}`)
+          logLine($, `PACE small ${phrase}${agent ? ` [agent ${agent.slice(0, 8)}]` : ''}`)
+          return { id: c.id }
+        }
+        S.mine = S.mine.filter(x => x.id !== c.id)
+        await save($)
+      }
+      logLine($, `PACE small-full ${phrase}`)
     }
     if (S.allowUntil >= at) {
       S.allowUntil = 0
@@ -1142,7 +1265,7 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
       }, { held: hs === undefined ? Infinity : hs.filter(h => h.mine && h.claim?.kind !== 'wait').reduce((s, h) => s + h.weight, 0), fair: fairShare(S.pace.heavySlots) })
     let by: Bypass = null
     const waitedFrom = waitedSince()
-    const pre = precheck(await seenFiles($, at), me, agent, at, S.pace, check, os)
+    const pre = precheck(await seenFiles($, at), me, agent, at, S.pace, check, os, phrase)
     // An unreadable heavy file holds every slot (L2) and is never bypassed: the cross-session state is not known
     // (Codex code r2). It lapses on its own (15 min with a live owner), so this cannot stall for ever.
     const isUnreadable = (hs: readonly { claim: unknown }[]) => hs.some(h => h.claim === null)
@@ -1203,7 +1326,7 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
       addWait(phrase, agent, at2, 'mem', commit!)
       S.commitHeld = true
       await save($)
-      return refuse($, phrase, agent, `The computer's memory is ${Math.round(commit!)}% committed (pacing limit ${memLimit}%; RAM + page file). If you must run it, run a smaller part (one test file) or fewer workers`, at2)
+      return refuse($, phrase, agent, `The computer's memory is ${Math.round(commit!)}% committed (pacing limit ${memLimit}%; RAM + page file). Smaller runs wait too until it falls; when it runs, use fewer workers`, at2, undefined, false)
     }
     if (dropWait(agent)) await save($)
     S.lastRefusal.delete(agent ?? 'main')
@@ -1611,7 +1734,8 @@ async function taskShellKeys($: Engine, command: string, claimAt: number, return
 /** R1: the stray-check script, closing (or listing) the stopped task's left-over test workers. */
 async function strayCheck($: Engine, keys: string[]): Promise<Stray[]> {
   try {
-    const r = await $.process.run(argv('stray-windows.ps1'), { stdin: JSON.stringify({ mode: S.closeStrayTests ? 'close' : 'list', keys }), timeoutMs: SAMPLE_TIMEOUT_MS })
+    // 0.6 (G2): the whole leftover tree, parents first, in up to 3 rounds; protected names are never closed.
+    const r = await $.process.run(argv('stray-windows.ps1'), { stdin: JSON.stringify({ mode: S.closeStrayTests ? 'close' : 'list', keys, protected: S.cfg.protectedNames }), timeoutMs: 30_000 })
     const out = JSON.parse(r.stdout.trim() || '[]') as unknown
     return Array.isArray(out)
       ? out.filter((x): x is Stray => typeof x?.pid === 'number' && typeof x?.name === 'string' && typeof x?.mem === 'number' && typeof x?.result === 'string')
@@ -1976,7 +2100,8 @@ async function heavyLine($: Engine, at: number): Promise<string> {
 
 async function guardianReport($: Engine) {
   const flags = await read($, flagsAtom)
-  if (!S.guardian) return 'The guardian is off. Turn it on in /plugin › chaos-guardian › settings (guardian).'
+  const orphanNote = S.closeOrphans ? ' Processes left by ended sessions are still closed (setting closeOrphans).' : ''
+  if (!S.guardian) return `The guardian is off: idle processes are not flagged. Turn it on in /plugin › chaos-guardian › settings (guardian).${orphanNote}`
   const at = await $.clock.now()
   const base = await folder($)
   const recent = base === null
@@ -2304,6 +2429,11 @@ export const register: Register = (on, options) => {
   S.commitWarn = Math.min(99, Math.max(60, S.commitLimit, Math.round(Number(options.commitWarn ?? 90) || 90)))
   const cap = Math.round(Number(options.nodeMemoryCapMB ?? 0) || 0)
   S.nodeCapMB = cap <= 0 ? 0 : Math.min(65_536, Math.max(1024, cap))
+  // 0.6 (G1, G6): one process's size (warn, cap) and orphans without the guardian. 0 turns a size off.
+  S.closeOrphans = options.closeOrphans !== false
+  const sizes = processSizes(options.processWarnGB, options.processCapGB)
+  S.processWarnBytes = sizes.warnBytes
+  S.processCapMB = sizes.capMB
   C.on = options.crashLog !== false
   C.detail = options.crashLogDetail === 'full' ? 'full' : 'commands'
   C.cap = Math.min(1000, Math.max(250, Math.round(Number(options.crashLogLines ?? 1000) || 1000)))
@@ -2392,6 +2522,8 @@ export const register: Register = (on, options) => {
         const isOver = e.tool === 'TaskStop' ? ran.isError !== true : isTaskOver(ran.result, ran.text)
         // 0.5.1 (R1): a task Claude stopped may leave test workers too.
         if (isOver && e.tool === 'TaskStop') tasksStopped([id], await $.clock.now())
+        // 0.6 (G5): the crash note lists background runs that never got this line.
+        if (isOver) logLine($, `BGEND ${id} ${e.tool === 'TaskStop' ? 'stopped' : 'done'}`)
         if (isOver) releaseTasks($, [id])
       }
       return ran
@@ -2417,6 +2549,7 @@ export const register: Register = (on, options) => {
         const ran = await next(sent)
         logEnd($, n, command, ran, Math.round((Date.now() - t0) / 1000))
         await spawnFailureNote($, ran, shell === 'bash').catch(() => undefined)
+        await oomNote($, ran).catch(() => undefined)
         return ran
       } catch (err) {
         logLine($, `END ${n} failed`)
@@ -2425,16 +2558,25 @@ export const register: Register = (on, options) => {
     }
     if (!S.pacing || S.isPaceOff || S.record === null) return logged(e)
     let phrase = heavyPhrase(command, shell, S.heavyList)
-    // 0.5 (F3a): heavy work inside a script the command runs. A failure to look is not heavy.
-    if (phrase === null && S.catchScripts) {
+    // 0.6 (G3): every heavy part is small (named test files with ≤ 2 workers, eslint on a few files).
+    let small = phrase !== null && smallRun(command, shell, S.heavyList)
+    let fromScript = false
+    // 0.5 (F3a): heavy work inside a script the command runs. A failure to look is not heavy. 0.6: a small run's
+    // other parts are looked at too; heavy work in a script makes it a normal heavy run.
+    if ((phrase === null || small) && S.catchScripts) {
       const found = await scriptPhrase($, command, shell).catch(() => null)
       if (found !== null) {
         phrase = found.phrase
+        small = false
+        fromScript = true
         logLine($, `PACE script ${found.script}: ${found.phrase}`)
       }
     }
     if (phrase === null) return S.catchScripts && S.isWindows ? lightCall($, e, logged) : logged(e)
     const agent = typeof e.agentId === 'string' ? e.agentId : null
+    // 0.6 (G4): a refused command did not run at all; its other parts (an edit, a git add) did not either.
+    const parts = fromScript ? '' : otherPartsText(otherParts(command, shell, S.heavyList))
+    const denied = (deny: string) => ({ deny: `${deny}${parts}` })
     // 0.5.1 (R3): an uncapped test runner is refused once, before it runs, with the runner's own fix; the next call
     // with that phrase goes through either way. No wait ticket, no quiet window; an idle main loop that never ran it
     // again gets one prompt (R0).
@@ -2444,20 +2586,20 @@ export const register: Register = (on, options) => {
       const k = workerCap(S.cores)
       if (agent === null) S.resume.cap = { phrase, k }
       logLine($, `PACE cap asked: ${phrase}`)
-      return { deny: capRefusal(phrase, k, S.cores) }
+      return denied(capRefusal(phrase, k, S.cores))
     }
     const timeout = typeof input.timeout === 'number' && input.timeout > 0 ? input.timeout : FG_DEFAULT_TIMEOUT_MS
     // A failure before the command runs refuses it, as a storage failure does (O3; code review r1 #2): heavy work
     // never starts unrecorded. /pace off is the way out if pacing itself is broken.
-    const got = await admit($, phrase, agent, timeout).catch(
-      (): Admission => ({ deny: `chaos-guardian pacing: ${phrase} was not started: pacing failed to check the heavy slot. Carry on with other work and try again later; the user can type /pace allow or /pace off.` }),
+    const got = await admit($, phrase, agent, timeout, small).catch(
+      (): Admission => ({ deny: `chaos-guardian pacing: ${phrase} was not started: pacing failed to check the heavy slot. Carry on with other work and try again later; the user can type /pace allow or /pace off.${agent !== null ? ` ${SUBAGENT_WAIT}` : ''}` }),
     )
     // 0.5.1 (R3): run again after the cap refusal. Admitted, it needs no wake; refused with a wait ticket, the pacing
     // offer resumes it; refused with no ticket (a storage or check failure), the cap wake stays (code review r1 #3).
     if (S.resume.cap?.phrase === phrase && (!('deny' in got) || S.mine.some(c => c.kind === 'wait' && c.phrase === phrase && c.agent === agent))) {
       S.resume.cap = null
     }
-    if ('deny' in got) return { deny: got.deny }
+    if ('deny' in got) return denied(got.deny)
     // 0.4: let Claude know why it ran past full slots (spare CPU or its wait cap). Never delays the command.
     if (got.note !== undefined && S.tellClaude) {
       void $.session.append({ message: { type: 'user', content: [{ type: 'text', text: got.note }] } }).catch(() => undefined)
@@ -2561,8 +2703,10 @@ export const register: Register = (on, options) => {
           e = { ...e, context: [...(e.context ?? []), block] }
         }
       }
+      // 0.6 (G5): finished and stopped tasks end in the crash log whether or not pacing is on.
+      const done = finishedTasks(e.text)
+      for (const id of new Set([...done, ...stops.map(s => s.taskId)])) logLine($, `BGEND ${id} ${stops.some(s => s.taskId === id) ? 'stopped' : 'done'}`)
       if (S.pacing) {
-        const done = finishedTasks(e.text)
         const over = lightOverByNotice(S.light, done)
         if (over.length > 0) S.light = S.light.filter(l => !over.includes(l.id))
         releaseTasks($, done)
