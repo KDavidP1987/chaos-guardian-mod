@@ -47,6 +47,8 @@ const TICK_MS = 30_000
 const SAMPLE_TIMEOUT_MS = 20_000
 const JOURNAL_LINES = 500
 const KEEPER_EVERY_SEC = 15
+/** 0.7.1: one "sub-agents may run now" note per sub-agent and command within this time. */
+const SUB_NOTE_QUIET_MS = 10 * 60_000
 /** A keeper reading older than this is not used (the keeper stopped or stalled). */
 const KEEPER_STALE_MS = 4 * KEEPER_EVERY_SEC * 1000
 /** Readings kept: 20 minutes, more than the longest interval (15) plus a late read. */
@@ -96,6 +98,8 @@ const S = {
   capFromProfile: false,
   /** 0.6 (G1): pids (or sampled keys) already told as too big, forgotten when they leave. */
   bigTold: new Set<string>(),
+  /** 0.7.1: `agent|phrase` → when the parent was last told that sub-agent may run it. */
+  subToldAt: new Map<string, number>(),
   oomToldAt: 0,
   capErrLogged: false,
   /** 0.6 (G1): the per-process cap the running keeper reports as set, in MB; 0 without one. */
@@ -1253,8 +1257,9 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
     if (S.record === null) return { id: '' }
     // 0.5 (F2): the same command from the same caller, refused under 2 min ago and not offered since, is refused
     // again before any read or renewal. /pace allow, an offer (persisted on the ticket) and the wait cap always get
-    // the full check; a different phrase does too.
-    if (S.allowUntil < at) {
+    // the full check; a different phrase does too. 0.7.1 (user report 12-02): a small run is never refused this way: it
+    // is the form the refusal itself offers, and only memory may hold it (checked below).
+    if (S.allowUntil < at && !small) {
       const key = `${agent ?? 'main'}|${phrase}`
       const last = S.recentRefusal.get(key)
       // The ticket must still be this phrase's: one ticket per caller, and a later refusal replaces its phrase.
@@ -1599,7 +1604,21 @@ async function askRelease($: Engine, owner: string, claimId: string, at: number)
 }
 
 /** Tells this session's Claude, at its next request, that the slot is free for commands refused earlier. */
-async function appendFree($: Engine, waiting: Claim[], fromAgents = false) {
+async function appendFree($: Engine, waiting0: Claim[], fromAgents = false) {
+  // 0.7.1 (user report 12-02): the parent gets one note per sub-agent and command within SUB_NOTE_QUIET_MS. A
+  // sub-agent refused again after its offer (the slot was taken first) is offered again, but the parent learns
+  // nothing new from the same text; the offer itself is unchanged.
+  let waiting = waiting0
+  if (fromAgents) {
+    const t = await $.clock.now()
+    for (const [k, at] of S.subToldAt) if (t - at > SUB_NOTE_QUIET_MS) S.subToldAt.delete(k)
+    waiting = waiting0.filter(c => !S.subToldAt.has(`${c.agent}|${c.phrase}`))
+    for (const c of waiting) S.subToldAt.set(`${c.agent}|${c.phrase}`, t)
+    if (waiting.length === 0) {
+      logLine($, `PACE free note skipped (told under ${SUB_NOTE_QUIET_MS / 60_000} min ago): ${waiting0.map(c => c.phrase).join(', ')}`)
+      return
+    }
+  }
   const list = [...new Set(waiting.map(c => c.phrase))].join(', ')
   // 0.5 (B2): worded by why they waited; one label when they share a reason, else the slot's.
   const whys = [...new Set(waiting.map(whyOf))]

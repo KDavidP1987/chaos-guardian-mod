@@ -1228,6 +1228,28 @@ test('0.5 F2: a repeat within 2 min is refused without a new check; at 2 min 1 s
   expect(ran).toEqual(['npx vitest run'])
 })
 
+test('0.7.1 (user report 12-02): the small form a refusal offers runs within its 2 minutes; a full run still waits', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, runs, CPU_95)
+  bash(on, ran)
+  await start($, clock)
+  const r1 = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(String((r1 as { deny?: string }).deny)).toContain('runs even now')
+  // 4 s later, exactly the offered form with four named files: it runs.
+  await step(clock, 4_000)
+  const small = 'npx vitest run --maxWorkers=2 a.test.ts b.test.ts c.test.ts d.test.ts'
+  const r2 = await settle(clock, call($, { tool: 'Bash', command: small }))
+  expect(String((r2 as { deny?: string }).deny ?? '')).not.toContain('no new check')
+  expect(ran).toEqual([small])
+  // The full run still waits: the small run cleared the caller's ticket, so it gets a full check, and the CPU refuses it.
+  const r3 = await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
+  expect(String((r3 as { deny?: string }).deny)).toContain('CPU is at 95%')
+  expect(ran).toEqual([small])
+})
+
 test('0.5 F1: a CPU refusal names who uses the CPU (Claude sessions, outside programs, unattributed)', ONE_SLOT, async ($, on) => {
   const files = new Map<string, string>()
   const runs: string[] = []
@@ -1422,6 +1444,50 @@ test('0.5 F2: after an offer, a retry inside the 2-minute window gets the full c
   // Under 2 minutes since the refusal, but offered: it runs.
   await settle(clock, call($, { tool: 'Bash', command: 'npx vitest run' }))
   expect(ran).toEqual(['npx vitest run'])
+})
+
+test('0.7.1 (user report 12-02): a sub-agent refused again after its offer gets no second identical note within 10 min', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 })
+  const session = mock.session(on)
+  engine(on, files, runs)
+  bash(on, ran)
+  let t = T0
+  const hold = (held: boolean) => {
+    files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify(otherSlot(t)))
+    files.set(`${BASE}/heavy/slot-01.json`, JSON.stringify(heavyOf('other', held ? [otherClaim()] : [])))
+  }
+  const tick = async () => { t += 35_000; hold(heldNow); await step(clock, 35_000) }
+  let heldNow = true
+  hold(true)
+  await start($, clock)
+  await $.turn.start({ text: 'run the tests', turnId: 't1' })
+  const notes = () => JSON.stringify(session.appended()).split('sub-agents of this session may run').length - 1
+  // Refused, then the slot frees: one note.
+  await settle(clock, call($, { tool: 'Bash', command: 'node --test', agentId: 'sub-1' } as any))
+  heldNow = false
+  await tick()
+  expect(notes()).toBe(1)
+  // The other session takes the slot again before the sub-agent retries: refused again, then freed again.
+  heldNow = true
+  await tick()
+  const again = await settle(clock, call($, { tool: 'Bash', command: 'node --test', agentId: 'sub-1' } as any))
+  expect(String((again as { deny?: string }).deny)).toMatch(/node --test (was not started|still waits)/)
+  heldNow = false
+  await tick()
+  await tick()
+  expect(notes()).toBe(1)
+  // Another sub-agent waiting for the same command is told.
+  heldNow = true
+  await tick()
+  await settle(clock, call($, { tool: 'Bash', command: 'node --test', agentId: 'sub-2' } as any))
+  heldNow = false
+  // sub-1's unused offer reserves the one slot for up to OFFER_MS (3 min); then sub-2 is offered and told.
+  for (let i = 0; i < 7; i++) await tick()
+  expect(notes()).toBe(2)
+  expect(ran).toEqual([])
 })
 
 test('0.4 wait cap and memory: at the warning line (90%) even a 10-minute waiter is held', { options: { heavySlots: 1 } }, async ($, on) => {

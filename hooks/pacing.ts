@@ -193,7 +193,11 @@ export function segments(command: string, shell: Shell): Segment[] {
       let body = ''
       while (j < text.length && text[j] !== '"') {
         if (text[j] === esc && j + 1 < text.length) {
-          body += text[j + 1]
+          // 0.7.1: in bash double quotes a backslash escapes only $ ` " \ and a newline; before anything else it
+          // stays (`"^\s+"` is `^\s+`). A PowerShell backtick escapes any character.
+          const n = text[j + 1]!
+          if (shell === 'bash' && !'$`"\\\n'.includes(n)) body += esc + n
+          else if (n !== '\n') body += n
           j += 2
           continue
         }
@@ -612,11 +616,55 @@ export function otherParts(command: string, shell: Shell, phrases: string[][], m
     if (cw === null) continue
     const heavy = 'inner' in cw ? heavyPhrase(cw.inner, cw.shell, phrases, 1) !== null : matchWords(cw.words, phrases) !== null
     if (heavy || seg.length === 0 || /^(cd|pushd|popd|echo|printf|true|:|set|export|Set-Location|Write-Host|Write-Output)$/i.test(seg[0]!)) continue
-    const text = seg.join(' ')
-    out.push(text.length > 60 ? `${text.slice(0, 59)}…` : text)
+    // 0.7.1 (user report 12-02): each word as it could be typed again, quoted when it needs it. Cut at 60 characters
+    // between words, or inside the last word before its quote is closed, so quotes stay balanced (code r1 #1).
+    out.push(clipWords(seg, shell, 60))
     if (out.length >= max) break
   }
   return out
+}
+
+/**
+ * 0.7.1: a word in single quotes when it holds a space, a quote, a backslash or a character the shell treats
+ * specially; plain words as they are. An inner single quote is `'\''` in bash and `''` in PowerShell.
+ */
+export function shellQuote(word: string, shell: Shell): string {
+  // Code r2 #3: PowerShell also splits on `,` and reads `@` (arrays, splatting).
+  const special = shell === 'bash' ? /[\s'"\\$`|&;<>(){}*?[\]#~!]/ : /[\s'"\\$`|&;<>(){}*?[\]#~!,@]/
+  if (word !== '' && !special.test(word)) return word
+  return shell === 'bash' ? `'${word.replace(/'/g, "'\\''")}'` : `'${word.replace(/'/g, "''")}'`
+}
+
+/**
+ * 0.7.1: words joined and quoted, at most `max` characters (counted in code points). A cut word ends in `…` inside
+ * its own quotes; a cut between words ends ` …`. In PowerShell a quoted command word gets `& ` so it still runs.
+ */
+export function clipWords(words: readonly string[], shell: Shell, max: number): string {
+  const len = (s: string) => Array.from(s).length
+  const quote = (w: string, i: number) => {
+    const q = shellQuote(w, shell)
+    return shell === 'powershell' && i === 0 && q !== w ? `& ${q}` : q
+  }
+  let text = ''
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!
+    const q = quote(w, i)
+    const sep = text === '' ? '' : ' '
+    // Code r2 #1: a word that is not the last leaves room for ` …` after it.
+    const limit = i === words.length - 1 ? max : max - 2
+    if (len(text) + len(sep) + len(q) <= limit) {
+      text += sep + q
+      continue
+    }
+    const room = max - len(text) - len(sep)
+    // The longest start of the word (code r2 #2: whole code points) that, with `…`, still fits once quoted.
+    const cps = Array.from(w)
+    let k = Math.min(cps.length, room)
+    while (k > 0 && len(quote(`${cps.slice(0, k).join('')}…`, i)) > room) k--
+    if (k > 0) return `${text}${sep}${quote(`${cps.slice(0, k).join('')}…`, i)}`
+    return text === '' ? '…' : `${text} …`
+  }
+  return text
 }
 
 /** 0.6 (G4): what the refusal adds when the command had other parts, which did not run either. */

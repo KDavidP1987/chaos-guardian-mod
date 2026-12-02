@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.1 (2026-12-02)
+
+- **The small form a refusal offers now runs.** After a heavy test run was refused, running exactly what the
+  refusal suggests (a few named test files with at most 2 workers) within 2 minutes was refused again by the
+  "no new check within 2 minutes" rule. Small runs now skip that rule; memory at the pacing limit still holds them.
+- **One "sub-agents may run now" note per sub-agent and command** within 10 minutes. A sub-agent refused again
+  after its offer (another session took the slot first) no longer sends the parent the same note twice.
+- **Refusals quote the parts that did not run** as they could be typed again (`grep -E '^\s+[-+]' f` instead of
+  `grep -E ^s+[-+] f`). Inside bash double quotes a backslash is now kept unless it escapes `$`, a backtick, `"`,
+  `\` or a newline, as bash does.
+
 ## 0.7.0 (2026-12-02)
 
 Defaults that fit the computer they run on, from 16 GB laptops to large workstations. **Restart every open Claude
