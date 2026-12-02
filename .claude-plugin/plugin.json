@@ -1,6 +1,6 @@
 {
   "name": "chaos-guardian",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "See how much CPU and memory each Claude Code session takes, let heavy commands (tests, builds) take turns across sessions so the computer is not overloaded, stop one runaway process before it fills memory, keep a crash log so the next session knows where work stopped, and close processes that ended sessions left behind.",
   "author": { "name": "SkillEra IO, LLC", "url": "https://skillera.io" },
   "license": "MIT",
@@ -45,7 +45,7 @@
     "heavySlots": {
       "type": "number",
       "title": "Heavy commands at once",
-      "description": "How many heavy commands may run at the same time across all Claude sessions on this computer while the CPU is busy (1 to 8). 0 = automatic: one per 8 logical processors, 2 to 6.",
+      "description": "How many heavy commands may run at the same time across all Claude sessions on this computer while the CPU is busy (1 to 8). 0 = automatic: one per 8 logical processors (at least 2), but no more than one per 12 GB of RAM, 1 to 8.",
       "default": 0
     },
     "headroomCpu": {
@@ -129,14 +129,14 @@
     "processWarnGB": {
       "type": "number",
       "title": "Big process warning (GB)",
-      "description": "Tell you and the session's Claude when one process this session started holds this much memory (a leak usually: databases or browsers a test never closes). 0 = off.",
-      "default": 8
+      "description": "Tell you and the session's Claude when one process this session started holds this much memory (a leak usually: databases or browsers a test never closes). -1 = automatic: 12.5 % of this computer's RAM, at least 2 GB (8 GB on 64 GB). 0 = off.",
+      "default": -1
     },
     "processCapGB": {
       "type": "number",
       "title": "Per-process memory cap (GB, Windows)",
-      "description": "No single process of a session may commit more than this: past it its next allocation fails and that process ends with an out-of-memory error, while the rest of the computer stays up. Never below the warning size. Needs Count every process. 0 = off. Applies at the next session start.",
-      "default": 16
+      "description": "No single process of a session may commit more than this: past it its next allocation fails and that process ends with an out-of-memory error, while the rest of the computer stays up. Never below the warning size. Needs Count every process. -1 = automatic: 25 % of this computer's RAM, at least 4 GB (16 GB on 64 GB). 0 = off. Applies at the next session start.",
+      "default": -1
     },
     "closeOrphans": {
       "type": "boolean",
@@ -189,8 +189,8 @@
     "idleMemoryMB": {
       "type": "number",
       "title": "Idle flag memory (MB)",
-      "description": "Only idle processes holding at least this much memory are flagged.",
-      "default": 300
+      "description": "Only idle processes holding at least this much memory are flagged. -1 = automatic: 0.5 % of this computer's RAM, at least 300 MB.",
+      "default": -1
     },
     "threshold": {
       "type": "number",

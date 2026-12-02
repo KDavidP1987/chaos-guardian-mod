@@ -431,13 +431,15 @@ export type CpuBreakdown = {
   outsideAll: number
   /** CPU no readable process accounts for; null when approximate. */
   unattributed: number | null
+  /** 0.7 (M6): the asking session's own share at this snapshot; null when it has no figure for it. */
+  own?: number | null
 }
 
 /**
  * 0.5 (F1): split the snapshot's CPU into the open Claude sessions, the top programs outside them, and what no
  * readable process accounts for. Null without a usable snapshot (no CPU figure, or older than 15 min).
  */
-export function cpuBreakdown(snap: Snapshot | null, records: readonly Slot[], at: number): CpuBreakdown | null {
+export function cpuBreakdown(snap: Snapshot | null, records: readonly Slot[], at: number, ownId?: string): CpuBreakdown | null {
   if (snap === null || snap.cpu === null || at - snap.at > BREAKDOWN_MAX_AGE_MS) return null
   const live = records.filter(r => !isSlotEnded(r, at))
   const union = new Set<string>()
@@ -478,6 +480,7 @@ export function cpuBreakdown(snap: Snapshot | null, records: readonly Slot[], at
   const total = snap.cpu
   const approx = overlap || claude + outsideAll > total + 2
   return {
+    own: ownId === undefined ? null : (matched.find(r => r.sessionId === ownId)?.load?.cpu ?? null),
     total, at: snap.at, approx, outside, outsideAll,
     claude: approx ? Math.min(claude, total) : claude,
     unattributed: approx ? null : Math.max(0, total - claude - outsideAll),
@@ -488,7 +491,7 @@ export function cpuBreakdown(snap: Snapshot | null, records: readonly Slot[], at
 export function breakdownText(b: CpuBreakdown, at: number): string {
   const ageMin = Math.round((at - b.at) / 60_000)
   const age = ageMin < 1 ? 'As of less than a minute ago' : `As of ${ageMin} min ago`
-  const parts = [`Claude sessions ${b.approx ? 'about ' : ''}${pct(b.claude)}`]
+  const parts = [`Claude sessions ${b.approx ? 'about ' : ''}${pct(b.claude)}${b.own !== undefined && b.own !== null ? ` (this session ${pct(b.own)})` : ''}`]
   if (b.outside.length > 0) parts.push(`outside Claude: ${b.outside.map(o => `${o.name} ${pct(o.pct)}`).join(', ')}`)
   if (b.unattributed !== null && b.unattributed >= 5) {
     parts.push(`${pct(b.unattributed)} not attributed to a readable process (system or elevated processes this user cannot read, short-lived processes, or timing)`)

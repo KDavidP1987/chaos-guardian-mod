@@ -575,6 +575,25 @@ test('0.5 F1 breakdown: stale records and old snapshots; parts over the total; s
   expect(t).toBe('As of less than a minute ago: Claude sessions 11%; outside Claude: Teams 2.0%.')
 })
 
+test('0.7 M6 breakdown: the asking session sees its own share, only when it has a figure for this snapshot', () => {
+  const procs = [bp(100, 'claude.exe', 10), bp(300, 'claude.exe', 6), bp(7, 'Teams', 2)]
+  const recs = () => [brec('me', 100, [100], 30), brec('other', 300, [300], 50)]
+  let b = cpuBreakdown(bsnap(88, procs), recs(), T0, 'me')!
+  expect(b.own).toBe(30)
+  expect(breakdownText(b, T0)).toContain('Claude sessions 80% (this session 30%)')
+  // No ownId (as before 0.7), an unknown id, or a stale own load: no own figure, text unchanged.
+  b = cpuBreakdown(bsnap(88, procs), recs(), T0)!
+  expect(b.own).toBe(null)
+  expect(breakdownText(b, T0)).not.toContain('this session')
+  expect(cpuBreakdown(bsnap(88, procs), recs(), T0, 'nobody')!.own).toBe(null)
+  b = cpuBreakdown(bsnap(88, procs), [brec('me', 100, [100], 30, 'job', T0 - IV), brec('other', 300, [300], 50)], T0, 'me')!
+  expect(b.own).toBe(null)
+  expect(breakdownText(b, T0)).not.toContain('this session')
+  // An idle own session still shows 0 %.
+  b = cpuBreakdown(bsnap(88, procs), [brec('me', 100, [100], 0), brec('other', 300, [300], 50)], T0, 'me')!
+  expect(breakdownText(b, T0)).toContain('(this session 0')
+})
+
 // ── 0.5 F3b: heavy work found by CPU ────────────────────────────────────────────────────────────────────────────
 
 /** Keeper readings every `stepMs` from T0, each interval at the given share of a 24-core machine. */

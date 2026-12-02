@@ -126,21 +126,75 @@ export const isNodePhrase = (phrase: string) => NODE_PHRASE.test(phrase)
 
 // ── one process too big (0.6, G1) ───────────────────────────────────────────────────────────────────────────────
 
+// ── the computer's own size (0.7, M1-M4) ────────────────────────────────────────────────────────────────────────
+
+export const GIB = 1024 ** 3
+
+/** The computer the session runs on: logical processors and visible physical RAM in bytes. */
+export type Profile = { cores: number; ramBytes: number }
+
 /**
- * The settings `processWarnGB` (default 8) and `processCapGB` (default 16) as bytes and MB. 0 turns either off; a cap
- * is never below the warning size; both are clamped to 1–1024 GB.
+ * 0.7 (M1, p2 #2): a profile only when both values are usable: `cores` an integer ≥ 1 and `memTotal` a finite
+ * number of at least 1 GiB. Anything else is no profile, and the fixed fallbacks apply.
  */
-export function processSizes(warnGB: unknown, capGB: unknown): { warnBytes: number; capMB: number } {
-  const gb = (v: unknown, d: number) => {
-    if (v === undefined || v === null || v === '') return d
-    const n = Number(v)
-    if (!Number.isFinite(n) || n <= 0) return n === 0 ? 0 : d
-    return Math.min(1024, Math.max(1, n))
-  }
-  const warn = gb(warnGB, 8)
-  let cap = gb(capGB, 16)
+export function asProfile(cores: unknown, memTotal: unknown): Profile | null {
+  if (typeof cores !== 'number' || !Number.isInteger(cores) || cores < 1) return null
+  if (typeof memTotal !== 'number' || !Number.isFinite(memTotal) || memTotal < GIB) return null
+  return { cores, ramBytes: memTotal }
+}
+
+/** A size setting as the person set it: automatic (unset, −1, any negative or unreadable value), off (0), or fixed. */
+export type SizeSetting = { kind: 'auto' } | { kind: 'off' } | { kind: 'fixed'; value: number }
+
+/** 0.7: reads a size setting; a fixed value is clamped to `min`–`max`. No `||` fallback: 0 must stay off. */
+export function sizeSetting(v: unknown, min: number, max: number): SizeSetting {
+  if (v === undefined || v === null || v === '') return { kind: 'auto' }
+  const n = Number(v)
+  if (!Number.isFinite(n) || n < 0) return { kind: 'auto' }
+  if (n === 0) return { kind: 'off' }
+  return { kind: 'fixed', value: Math.min(max, Math.max(min, n)) }
+}
+
+/** Fixed fallbacks when the computer's size is not known (the 0.6 defaults). */
+export const FALLBACK_WARN_GB = 8
+export const FALLBACK_CAP_GB = 16
+export const FALLBACK_IDLE_MB = 300
+
+/** 0.7 (M3): automatic sizes from the RAM: warning 12.5 % (≥ 2 GiB), cap 25 % (≥ 4 GiB), whole GiB, nearest. */
+export function autoSizesGB(ramBytes: number | null): { warn: number; cap: number } {
+  if (ramBytes === null) return { warn: FALLBACK_WARN_GB, cap: FALLBACK_CAP_GB }
+  const gib = ramBytes / GIB
+  return { warn: Math.min(1024, Math.max(2, Math.round(gib * 0.125))), cap: Math.min(1024, Math.max(4, Math.round(gib * 0.25))) }
+}
+
+/**
+ * The settings `processWarnGB` and `processCapGB` as bytes and MB. Automatic (the 0.7 default, −1) follows the RAM
+ * (`autoSizesGB`), or 8 / 16 GB with no profile. 0 turns either off; a fixed value is clamped to 1–1024 GB; a cap is
+ * never below the warning size.
+ */
+export function processSizes(warnGB: unknown, capGB: unknown, ramBytes: number | null = null): {
+  warnBytes: number; capMB: number; warnAuto: boolean; capAuto: boolean
+} {
+  const auto = autoSizesGB(ramBytes)
+  const pick = (s: SizeSetting, d: number) => (s.kind === 'auto' ? d : s.kind === 'off' ? 0 : s.value)
+  const ws = sizeSetting(warnGB, 1, 1024)
+  const cs = sizeSetting(capGB, 1, 1024)
+  const warn = pick(ws, auto.warn)
+  let cap = pick(cs, auto.cap)
   if (cap > 0 && warn > 0 && cap < warn) cap = warn
-  return { warnBytes: Math.round(warn * 1024 ** 3), capMB: Math.round(cap * 1024) }
+  return { warnBytes: Math.round(warn * GIB), capMB: Math.round(cap * 1024), warnAuto: ws.kind === 'auto', capAuto: cs.kind === 'auto' }
+}
+
+/**
+ * 0.7 (M4): the idle flag's memory floor in bytes. Automatic: max(300 MB, 0.5 % of RAM), or 300 MB with no profile.
+ * 0 → the 50 MB floor (as before 0.7); a fixed value is clamped to 50 MB–64 GB.
+ */
+export function idleMemBytes(setting: unknown, ramBytes: number | null): { bytes: number; auto: boolean } {
+  const s = sizeSetting(setting, 50, 65_536)
+  const mb = s.kind === 'auto'
+    ? (ramBytes === null ? FALLBACK_IDLE_MB : Math.max(FALLBACK_IDLE_MB, Math.round((ramBytes * 0.005) / 1024 ** 2)))
+    : s.kind === 'off' ? 50 : s.value
+  return { bytes: Math.round(mb * 1024 ** 2), auto: s.kind === 'auto' }
 }
 
 /** One big process a reading or a snapshot reports: its key (pid, or pid@created) and its size in bytes. */

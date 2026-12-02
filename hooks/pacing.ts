@@ -660,8 +660,19 @@ export const LONG_HOLD_MS = 15 * 60_000
 export const HEADROOM_CPU = 60
 export const MAX_WAIT_MS = 10 * 60_000
 
-/** 0.4: the default number of heavy slots for a computer: one per 8 logical processors, 2 to 6. */
-export const defaultSlots = (cores: number) => Math.min(6, Math.max(2, Math.round((Number.isFinite(cores) ? cores : 0) / 8)))
+/**
+ * The default number of heavy slots for a computer.
+ * - 0.7 (M2), RAM known: one per 8 logical processors (at least 2), but no more than one per 12 GiB of RAM, 1 to 8.
+ *   Only memory can bring it to 1 (under 24 GiB).
+ * - RAM not known: the 0.4 rule, one per 8 logical processors, 2 to 6.
+ */
+export function defaultSlots(cores: number, ramBytes: number | null = null): number {
+  const c = Number.isFinite(cores) ? cores : 0
+  if (ramBytes === null || !Number.isFinite(ramBytes) || ramBytes <= 0) return Math.min(6, Math.max(2, Math.round(c / 8)))
+  const byCores = Math.max(2, Math.round(c / 8))
+  const byRam = Math.floor(ramBytes / 1024 ** 3 / 12)
+  return Math.min(8, Math.max(1, Math.min(byCores, byRam)))
+}
 
 /** Why a refused-by-slots command may run anyway (0.4): spare CPU, or it has waited long enough. */
 export type Bypass = 'headroom' | 'cap' | null

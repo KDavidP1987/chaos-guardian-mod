@@ -127,12 +127,13 @@ test('0.6 G8: codex exec is light by default', () => {
 
 // ── G1 one process too big ──────────────────────────────────────────────────────────────────────────────────────
 
-test('0.6 G1: sizes: defaults 8 and 16 GB, 0 turns off, the cap never below the warning', () => {
-  expect(processSizes(undefined, undefined)).toEqual({ warnBytes: 8 * 1024 ** 3, capMB: 16 * 1024 })
-  expect(processSizes(0, 0)).toEqual({ warnBytes: 0, capMB: 0 })
-  expect(processSizes(12, 10)).toEqual({ warnBytes: 12 * 1024 ** 3, capMB: 12 * 1024 })
-  expect(processSizes('x', -3)).toEqual({ warnBytes: 8 * 1024 ** 3, capMB: 16 * 1024 })
-  expect(processSizes(0, 4)).toEqual({ warnBytes: 0, capMB: 4 * 1024 })
+test('0.6 G1: sizes: defaults 8 and 16 GB (0.7: with no RAM known), 0 turns off, the cap never below the warning', () => {
+  const ps = (w: unknown, c: unknown) => { const r = processSizes(w, c); return { warnBytes: r.warnBytes, capMB: r.capMB } }
+  expect(ps(undefined, undefined)).toEqual({ warnBytes: 8 * 1024 ** 3, capMB: 16 * 1024 })
+  expect(ps(0, 0)).toEqual({ warnBytes: 0, capMB: 0 })
+  expect(ps(12, 10)).toEqual({ warnBytes: 12 * 1024 ** 3, capMB: 12 * 1024 })
+  expect(ps('x', -3)).toEqual({ warnBytes: 8 * 1024 ** 3, capMB: 16 * 1024 })
+  expect(ps(0, 4)).toEqual({ warnBytes: 0, capMB: 4 * 1024 })
 })
 
 test('0.6 G1: each big process is told once while it lives; one that left can be told again', () => {

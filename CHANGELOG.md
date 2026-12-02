@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.0 (2026-12-02)
+
+Defaults that fit the computer they run on, from 16 GB laptops to large workstations. **Restart every open Claude
+Code session after updating.** Settings you set yourself keep their values.
+
+- **Heavy commands at once (automatic)** now follows RAM as well as cores: one per 8 logical processors (at least
+  2), but no more than one per 12 GB of RAM, up to 8. On a 16 GB computer it is 1, on 24 threads with 64 GB or
+  more it stays 3, on 64 threads with 256 GB it is 8. More still run alongside while CPU and memory have room.
+- **Big process warning** and **Per-process memory cap** are automatic by default (−1): 12.5 % and 25 % of this
+  computer's RAM, at least 2 and 4 GB. That is 8 / 16 GB on 64 GB (as before), 2 / 4 GB on 16 GB, 16 / 32 GB on
+  128 GB. The cap is fixed when the session starts; the warning follows later readings.
+- **Idle flag memory** is automatic by default (−1): 0.5 % of RAM, at least 300 MB.
+- **`/load` and `/pace` show the computer** (threads, RAM) and what follows from it, marked automatic or setting.
+- **A CPU refusal shows this session's own share** next to all Claude sessions', so a session can see whether its
+  own runs are the load.
+- If the computer's size cannot be read, the 0.6 values apply (8 / 16 GB, 300 MB, slots from cores).
+
 ## 0.6.1 (2026-12-01)
 
 - **Playwright's shared browser cache.** `playwright install` ends by deleting every cached browser that no

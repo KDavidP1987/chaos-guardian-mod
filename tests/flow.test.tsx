@@ -34,7 +34,7 @@ const BAND = {
 
 type Call = { script: string; stdin?: string }
 
-function engine(on: any, files: Map<string, string>, calls: Call[], samples: string[]) {
+function engine(on: any, files: Map<string, string>, calls: Call[], samples: string[], whoami = sample(0, '0', '0')) {
   on('env.get', (_: unknown, e: { name: string }) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
   on('session.id', () => ({ value: 'me-session' }))
   on('session.machine', () => ({ value: { sysname: 'Windows_NT', release: '10', machine: 'x86_64', runtimes: [] } }))
@@ -57,7 +57,7 @@ function engine(on: any, files: Map<string, string>, calls: Call[], samples: str
     const script = String(e.argv[e.argv.length - 1]).split('/').pop() ?? ''
     calls.push({ script, stdin: e.init?.stdin })
     let stdout = ''
-    if (script === 'whoami-windows.ps1') stdout = sample(0, '0', '0')
+    if (script === 'whoami-windows.ps1') stdout = whoami
     else if (script === 'windows.ps1') stdout = samples.shift() ?? ''
     else if (script === 'close-windows.ps1') {
       const req = JSON.parse(e.init?.stdin ?? '{}') as { items: { pid: number; created: string }[] }
@@ -113,8 +113,8 @@ test('job keeper: the band counts the job’s CPU, ended processes included, and
     wake?.()
   }
   const spawned: string[][] = []
-  on('process.spawn', async function* (_: unknown, e: { argv: string[] }) {
-    spawned.push(e.argv)
+  on('process.spawn', async function* (_: unknown, e: { argv: readonly string[] }) {
+    spawned.push([...e.argv])
     for (;;) {
       while (lines.length > 0) yield { stream: 'stdout', text: lines.shift()! }
       await new Promise<void>(r => { wake = r })
@@ -127,8 +127,8 @@ test('job keeper: the band counts the job’s CPU, ended processes included, and
   const args = spawned[0] ?? []
   expect(String(args[args.length - 7]).endsWith('keeper-windows.ps1')).toBe(true)
   // 0.4: the fifth argument is AllowBreakaway, off by default (Git Bash's children stay in the job). 0.6 (G1): then
-  // the per-process cap (16 GB) and the warning size (8 GB), in MB.
-  expect(args.slice(-6)).toEqual(['100', ft(T0 - 60 * MIN), '15', '0', '16384', '8192'])
+  // the per-process cap and the warning size, in MB. 0.7 (M3): automatic from whoami's 16 GB: 25 % → 4 GB, 12.5 % → 2 GB.
+  expect(args.slice(-6)).toEqual(['100', ft(T0 - 60 * MIN), '15', '0', '4096', '2048'])
   await clock.advance(1_000)
   await clock.advance(4 * MIN + 30_000)
   // Between the two samples the dev server (310) used no CPU, but the job counted 90 s: short commands that ended.
@@ -373,4 +373,86 @@ test('0.5 F3b: a quiet session with a light call makes no late claim; an adopted
   expect(all.filter(c => c.kind === 'bg')).toEqual([])
   h.release()
   await running
+})
+
+// ── 0.7 machine-relative defaults (M1-M5) ──────────────────────────────────────────────────────────────────────
+
+const GB = 1024 ** 3
+const withRam = (s: string, gib: number) => s.replace(`"memTotal":${16 * GB}`, `"memTotal":${gib * GB}`)
+
+test('0.7 M1-M5: the keeper cap follows whoami\'s RAM and stays; slots, warning and idle flag follow later snapshots', { options: { intervalMinutes: 5 } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const calls: Call[] = []
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, calls, [withRam(sample(100, '1000', '2000', false), 64), withRam(sample(100, '1600', '3000', false), 64)])
+  const spawned: string[][] = []
+  on('process.spawn', async function* (_: unknown, e: { argv: readonly string[] }) {
+    spawned.push([...e.argv])
+    await new Promise<void>(() => undefined)
+  })
+  await $.session.start({ cwd: '/work/my-project', surface: 'terminal', isInteractive: true } as any)
+  // whoami: 4 threads, 16 GB → cap 4 GB, warning 2 GB; memory alone brings the slots to 1.
+  expect((spawned[0] ?? []).slice(-2)).toEqual(['4096', '2048'])
+  const before = String(((await $.command.run({ command: 'pace', args: '' } as any)) as { text?: string }).text)
+  expect(before).toContain('This computer: 4 threads, 16 GB RAM → 1 heavy at once (automatic), big-process warning 2 GB (automatic), cap 4 GB (automatic), idle flag 300 MB (automatic)')
+  // The snapshots report 64 GB (a different reading): slots and warning follow, the running keeper's cap does not.
+  await clock.advance(1_000)
+  const after = String(((await $.command.run({ command: 'load', args: '' } as any)) as { text?: string }).text)
+  expect(after).toContain('This computer: 4 threads, 64 GB RAM → 2 heavy at once (automatic), big-process warning 8 GB (automatic), cap 4 GB (automatic), idle flag 328 MB (automatic)')
+  expect(spawned.length).toBe(1)
+})
+
+test('0.7 M3/M5: sizes and slots set by the person stay as set, whatever the RAM', { options: { intervalMinutes: 5, processWarnGB: 8, processCapGB: 16, heavySlots: 5 } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const calls: Call[] = []
+  mock.clock(on, { now: T0 })
+  engine(on, files, calls, [sample(100, '1000', '2000', false)])
+  const spawned: string[][] = []
+  on('process.spawn', async function* (_: unknown, e: { argv: readonly string[] }) {
+    spawned.push([...e.argv])
+    await new Promise<void>(() => undefined)
+  })
+  await $.session.start({ cwd: '/work/my-project', surface: 'terminal', isInteractive: true } as any)
+  expect((spawned[0] ?? []).slice(-2)).toEqual(['16384', '8192'])
+  const text = String(((await $.command.run({ command: 'pace', args: '' } as any)) as { text?: string }).text)
+  expect(text).toContain('This computer: 4 threads, 16 GB RAM → 5 heavy at once (setting), big-process warning 8 GB (setting), cap 16 GB (setting)')
+})
+
+test('0.7 (code r1 #1/#3): no usable size → the 0.6 values, labelled as defaults; a later bad reading never replaces a good one', { options: { intervalMinutes: 5 } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const calls: Call[] = []
+  const clock = mock.clock(on, { now: T0 })
+  // whoami reports 0.5 GB (no profile); the snapshots then report 64 GB, then 0.5 GB again.
+  const half = (s: string) => s.replace(`"memTotal":${16 * GB}`, `"memTotal":${GB / 2}`).replace(`"memFree":${8 * GB}`, `"memFree":${GB / 4}`)
+  engine(on, files, calls, [withRam(sample(100, '1000', '2000', false), 128), half(sample(100, '1600', '3000', false))], half(sample(0, '0', '0')))
+  const spawned: string[][] = []
+  on('process.spawn', async function* (_: unknown, e: { argv: readonly string[] }) {
+    spawned.push([...e.argv])
+    await new Promise<void>(() => undefined)
+  })
+  await $.session.start({ cwd: '/work/my-project', surface: 'terminal', isInteractive: true } as any)
+  expect((spawned[0] ?? []).slice(-2)).toEqual(['16384', '8192'])
+  const none = String(((await $.command.run({ command: 'pace', args: '' } as any)) as { text?: string }).text)
+  expect(none).toContain('This computer: size not read yet → 2 heavy at once (default until the size is read), big-process warning 8 GB (default until the size is read), cap 16 GB (default: the size was not read before the session started)')
+  await clock.advance(1_000)
+  // 128 GB: the warning follows (16 GB), the running keeper's cap stays the fallback and is labelled so.
+  const good = String(((await $.command.run({ command: 'load', args: '' } as any)) as { text?: string }).text)
+  expect(good).toContain('This computer: 4 threads, 128 GB RAM → 2 heavy at once (automatic), big-process warning 16 GB (automatic), cap 16 GB (default: the size was not read before the session started)')
+  await clock.advance(5 * MIN)
+  expect(calls.filter(c => c.script === 'windows.ps1').length).toBe(2)
+  const kept = String(((await $.command.run({ command: 'load', args: '' } as any)) as { text?: string }).text)
+  expect(kept).toContain('This computer: 4 threads, 128 GB RAM')
+})
+
+test('0.7 (code r1 #2): 0 turns a size off and says it is a setting', { options: { intervalMinutes: 5, processWarnGB: 0, processCapGB: 0, idleMemoryMB: 0 } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const calls: Call[] = []
+  mock.clock(on, { now: T0 })
+  engine(on, files, calls, [sample(100, '1000', '2000', false)])
+  on('process.spawn', async function* () {
+    await new Promise<void>(() => undefined)
+  })
+  await $.session.start({ cwd: '/work/my-project', surface: 'terminal', isInteractive: true } as any)
+  const text = String(((await $.command.run({ command: 'pace', args: '' } as any)) as { text?: string }).text)
+  expect(text).toContain('big-process warning off (setting), cap off (setting), idle flag 50 MB (setting)')
 })

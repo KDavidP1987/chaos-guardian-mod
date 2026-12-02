@@ -87,7 +87,7 @@ Settings live in `/config` under chaos-guardian:
 | **Count every process (Windows)** | on | Counts short commands and detached processes exactly (see *How it works*). Off: sampled processes only, shown with `≈`. |
 | **Pacing** | on | Heavy commands take turns (see *Pacing*). |
 | **Pacing CPU limit (%)** | 85 | A heavy command does not start while the computer's CPU is at or above this, 50 to 100. |
-| **Heavy commands at once** | 0 (automatic) | Across all sessions on the computer while it is busy, 1 to 8. Automatic: one per 8 logical processors, 2 to 6. |
+| **Heavy commands at once** | 0 (automatic) | Across all sessions on the computer while it is busy, 1 to 8. Automatic: one per 8 logical processors (at least 2), but no more than one per 12 GB of RAM, up to 8 (1 on a 16 GB computer, 3 on 24 threads with 64 GB or more). |
 | **Run alongside below CPU (%)** | 60 | Under this CPU (and memory under the pacing limit), a heavy command starts even with the slots full. 0 = never. |
 | **Longest wait (minutes)** | 10 | A command that has waited this long runs anyway; only memory at the warning line still holds it, 2 to 60. |
 | **Long hold (minutes)** | 15 | A heavy command running this long keeps running but no longer takes a slot, 5 to 120. |
@@ -99,8 +99,8 @@ Settings live in `/config` under chaos-guardian:
 | **Pacing memory limit (%)** | 80 | A heavy command does not start while committed memory (RAM + page file) is at or above this, 50 to 95. |
 | **Memory warning at (%)** | 90 | You and Claude are warned once per episode at this commit share, 60 to 99. |
 | **Node memory cap (MB)** | 0 (off) | Heavy Node commands get `--max-old-space-size` set to this, 1024 to 65536. |
-| **Big process warning (GB)** | 8 | You and the session's Claude are told when one process it started holds this much. 0 = off. |
-| **Per-process memory cap (GB, Windows)** | 16 | No single process of a session may commit more; it ends with an out-of-memory error instead. Never below the warning; needs **Count every process**; 0 = off; applies at the next session start. |
+| **Big process warning (GB)** | −1 (automatic) | You and the session's Claude are told when one process it started holds this much. Automatic: 12.5 % of the computer's RAM, at least 2 GB (8 GB on 64 GB). 0 = off. |
+| **Per-process memory cap (GB, Windows)** | −1 (automatic) | Automatic: 25 % of the computer's RAM, at least 4 GB (16 GB on 64 GB). No single process of a session may commit more; it ends with an out-of-memory error instead. Never below the warning; needs **Count every process**; 0 = off; applies at the next session start. |
 | **Close a stopped run's leftovers** | on | Windows: closes what a stopped background command left running (see *What the guardian will and won't close*). Off: listed for Claude. |
 | **Close what ended sessions left** | on | Closes processes left by ended sessions after the orphan grace, also with the guardian off. |
 | **Crash log** | on | Keeps a log on disk of commands and edits for recovery after a crash (see *Crash log*). |
@@ -110,7 +110,7 @@ Settings live in `/config` under chaos-guardian:
 | **Tell Claude about idle processes** | on | With the guardian on, gives the session's Claude a short note when its own processes sit idle. |
 | **Orphan grace (minutes)** | 10 | How long a leftover process must stay before it is closed. |
 | **Idle after (minutes)** | 30 | No CPU (and on Windows no disk activity) for this long counts as idle. |
-| **Idle flag memory (MB)** | 300 | Only idle processes at least this large are reported. |
+| **Idle flag memory (MB)** | −1 (automatic) | Only idle processes at least this large are reported. Automatic: 0.5 % of the computer's RAM, at least 300 MB. 0 = every idle process of 50 MB or more. |
 | **Load threshold (%)** | 90 | The overload level for CPU and memory. |
 | **Sustained for (minutes)** | 10 | How long the load must stay over the threshold. |
 | **Never close** | editors, browsers, terminals, Docker, Ollama | Program names the guardian never closes. |
@@ -175,10 +175,10 @@ stops only for your decisions, or when its work is done.
   **Node memory cap** sets `NODE_OPTIONS=--max-old-space-size` for heavy Node commands; it caps each Node process
   (and each worker), not a whole run, and a run that needs more fails with an out-of-memory error instead of
   freezing the computer.
-- **One process too big.** A process a session started that holds **Big process warning** (8 GB) or more gets
+- **One process too big.** A process a session started that holds **Big process warning** (12.5 % of RAM by default, 8 GB on 64 GB) or more gets
   a toast and a note for that session's Claude naming it and its run: usually a leak, such as databases or
-  browsers a test never closes. On Windows, with **Count every process**, the **Per-process memory cap** (16 GB)
-  stops any single process of the session at that size: its next allocation fails and it ends with an
+  browsers a test never closes. On Windows, with **Count every process**, the **Per-process memory cap** (25 % of RAM by
+  default, 16 GB on 64 GB) stops any single process of the session at that size: its next allocation fails and it ends with an
   out-of-memory error while everything else keeps running. Claude is told why such a command failed.
 - **Small runs go through.** One to five named test files with at most 2 workers
   (`npx vitest run --maxWorkers=2 src/a.test.ts`, `jest -w 2`, `playwright test --workers=1`), or eslint on up to

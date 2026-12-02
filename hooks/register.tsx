@@ -23,9 +23,9 @@ import { heavyInPackage, heavyInScript, SCRIPT_MAX_BYTES, scriptPaths, scriptRun
 import type { ScriptKind } from './scripts'
 import {
   capCommand, exitCodeOf, isCommitClear, isCommitHigh, isSpawnFailure, keeperCommit, parseMemNowMac, parseMemNowWindows, spawnFailureText, topUsers,
-  warnStep, bigText, bigToast, bigToTell, oomKind, oomText, processSizes,
+  warnStep, bigText, bigToast, bigToTell, oomKind, oomText, processSizes, asProfile, idleMemBytes, GIB,
 } from './memguard'
-import type { Big } from './memguard'
+import type { Big, Profile } from './memguard'
 import { cacheOpText, isMissingBrowser, missingBrowserText, playwrightCacheOp } from './sharedcache'
 import type { CacheOp } from './sharedcache'
 import {
@@ -85,6 +85,15 @@ const S = {
   /** 0.6 (G1): one process's size that is told (bytes; 0 = off), and the per-process cap on Windows (MB; 0 = off). */
   processWarnBytes: 8 * 1024 ** 3,
   processCapMB: 16 * 1024,
+  /** 0.7 (M1): the computer's size (whoami at start, then every valid snapshot); null until known. */
+  profile: null as Profile | null,
+  /** 0.7: the size settings as the person set them, resolved against `profile` by `applyProfile`. */
+  sizeOpts: { warn: undefined as unknown, cap: undefined as unknown, idle: undefined as unknown },
+  warnAuto: true,
+  capAuto: true,
+  idleAuto: true,
+  /** 0.7: whether the per-process cap was resolved from a profile before the keeper started (else the fallback). */
+  capFromProfile: false,
   /** 0.6 (G1): pids (or sampled keys) already told as too big, forgotten when they leave. */
   bigTold: new Set<string>(),
   oomToldAt: 0,
@@ -412,6 +421,8 @@ async function runSampler($: Engine, script: string): Promise<{ raw: Raw; wallMs
 /** Finds this session's Claude process: the nearest one above a sampler run. */
 async function discoverRoot($: Engine) {
   const got = await runSampler($, S.isWindows ? 'whoami-windows.ps1' : 'macos.sh')
+  // 0.7 (M1, p2 #1/#3): the computer's size before the keeper starts, so its cap follows the RAM.
+  if (got !== null) applyProfile(asProfile(got.raw.cores, got.raw.memTotal))
   const root = got === null ? null : findRoot(got.raw)
   S.root = root
   await update($, rootAtom, () => (root === null ? 'none' : 'found'))
@@ -509,10 +520,48 @@ const freshKeeper = (at: number) => (S.keeper !== null && at - S.keeper.gotAt <=
 async function readSnapshot($: Engine, at: number): Promise<Snapshot | null> {
   const base = await folder($)
   const snap = base === null ? null : asSnapshot(await readJson($, `${base}/snapshot.json`), at)
-  // 0.4: with Heavy commands at once unset, the slots follow the computer's logical processors.
-  if (snap !== null) S.cores = snap.cores
-  if (snap !== null && S.slotsAuto) S.pace = { ...S.pace, heavySlots: defaultSlots(snap.cores) }
+  // 0.4: with Heavy commands at once unset, the slots follow the computer (0.7: its cores and RAM).
+  // Code r1 #3: a snapshot with an unusable core count never replaces a good one.
+  if (snap !== null && Number.isInteger(snap.cores) && snap.cores >= 1) S.cores = snap.cores
+  if (snap !== null) applyProfile(asProfile(snap.cores, snap.memTotal))
+  if (snap !== null && S.slotsAuto && S.profile === null) S.pace = { ...S.pace, heavySlots: defaultSlots(snap.cores) }
   return snap
+}
+
+/**
+ * 0.7 (M1-M4, p2 #1-#3): resolves the automatic values against a new valid profile. A null profile never replaces a
+ * good one. Slots, the warning size and the idle flag follow every valid profile; fixed settings never change; the
+ * per-process cap is resolved only until the keeper has started (it is a job limit fixed at keeper start).
+ */
+function applyProfile(p: Profile | null) {
+  if (p === null) return
+  S.profile = p
+  if (S.cores === 0) S.cores = p.cores
+  if (S.slotsAuto) S.pace = { ...S.pace, heavySlots: defaultSlots(p.cores, p.ramBytes) }
+  const sizes = processSizes(S.sizeOpts.warn, S.sizeOpts.cap, p.ramBytes)
+  S.processWarnBytes = sizes.warnBytes
+  if (S.keeperState === 'off') {
+    S.processCapMB = sizes.capMB
+    S.capFromProfile = true
+  }
+  S.cfg = { ...S.cfg, idleMemBytes: idleMemBytes(S.sizeOpts.idle, p.ramBytes).bytes }
+}
+
+/** 0.7 (M5): one line on the computer's size and what follows from it, for `/load` and `/pace`. */
+function profileLine(): string {
+  const p = S.profile
+  const gb = (bytes: number) => `${Math.round(bytes / GIB)} GB`
+  // Code r1 #1: with no profile an automatic value is the fixed fallback, and says so.
+  const how = (auto: boolean) => (!auto ? 'setting' : p === null ? 'default until the size is read' : 'automatic')
+  const machine = p === null ? 'This computer: size not read yet' : `This computer: ${p.cores} threads, ${gb(p.ramBytes)} RAM`
+  const slots = `${S.pace.heavySlots} heavy at once (${how(S.slotsAuto)})`
+  // Code r1 #2: 0 is only ever a setting.
+  const warn = S.processWarnBytes > 0 ? `big-process warning ${gb(S.processWarnBytes)} (${how(S.warnAuto)})` : 'big-process warning off (setting)'
+  // The cap is fixed at keeper start: automatic only if the size was known by then.
+  const capHow = S.capAuto && !S.capFromProfile ? 'default: the size was not read before the session started' : how(S.capAuto)
+  const cap = !S.isWindows ? '' : S.processCapMB > 0 ? `, cap ${Math.round(S.processCapMB / 1024)} GB (${capHow})` : ', cap off (setting)'
+  const idle = `idle flag ${Math.round(S.cfg.idleMemBytes / 1024 ** 2)} MB (${how(S.idleAuto)})`
+  return `${machine} → ${slots}, ${warn}${cap}, ${idle}`
 }
 
 async function readLease($: Engine): Promise<Lease | null> {
@@ -1338,7 +1387,7 @@ function admit($: Engine, phrase: string, agent: string | null, timeoutMs: numbe
       S.mine = S.mine.filter(x => x.id !== c.id)
       addWait(phrase, agent, at2, 'cpu', cpu.cpu)
       await save($)
-      const bd = cpuBreakdown(await readSnapshot($, at2), await readSlots($, at2), at2)
+      const bd = cpuBreakdown(await readSnapshot($, at2), await readSlots($, at2), at2, S.record?.sessionId)
       return refuse($, phrase, agent, `The computer's CPU is at ${Math.round(cpu.cpu)}% (pacing limit ${S.pace.pacingCpu}%)`, at2, bd ? breakdownText(bd, at2) : undefined)
     }
     // 0.3 (C6): commit memory. A missing reading lets the command run (missing data is not a broken state).
@@ -2023,6 +2072,7 @@ async function paceReport($: Engine, at: number): Promise<string> {
   const loads = new Map((await readSlots($, at)).filter(s => !isSlotEnded(s, at)).map(s => [s.sessionId, s.load] as const))
   const lines = [
     `Pacing: ${S.isPaceOff ? 'OFF for this session (/pace on)' : 'on'} · ${S.pace.heavySlots} heavy command${S.pace.heavySlots > 1 ? 's' : ''} at a time · CPU limit ${S.pace.pacingCpu}% · more run alongside while CPU < ${S.pace.headroomCpu ?? 0}% · no wait over ${Math.round((S.pace.maxWaitMs ?? 0) / 60_000)} min · holds over ${Math.round((S.pace.longHoldMs ?? 0) / 60_000)} min take no slot${S.allowUntil >= at ? ' · next heavy command allowed (/pace allow)' : ''}`,
+    profileLine(),
     `CPU: ${cpu ? `${pct(cpu.cpu)} (${cpu.source}, ${minutes(at - cpu.at)} ago)` : 'not read yet'}${S.bgCost ? ` · background check ${(S.bgCost.wallMs / 1000).toFixed(1)} s` : ''}`,
     `Memory (commit, RAM + page file): ${S.memCache?.pct != null ? `${pct(S.memCache.pct)} (${S.memCache.source}, ${minutes(at - S.memCache.at)} ago)` : 'not read yet'} · limit ${S.commitLimit}% · warning ${S.commitWarn}%${S.commitHeld ? ' · commands refused for memory are offered again only 5 points under the limit' : ''}${S.nodeCapMB > 0 ? ` · Node cap ${S.nodeCapMB} MB` : ''}`,
     hs.length === 0 ? 'Heavy slot: free' : 'Heavy slot:',
@@ -2104,6 +2154,7 @@ async function loadReport($: Engine) {
         : `This session: job accounting is ${S.keeperState}${S.keeperWhy ? ` (${S.keeperWhy})` : ''}, so its figures are sampled processes only (≈).`
   return [
     `Computer: CPU ${pct(snap.cpu)} · memory ${bytes(snap.memUsed)} of ${bytes(snap.memTotal)} (${pct((snap.memUsed / snap.memTotal) * 100)}) · read ${age} ago · ${cost}`,
+    profileLine(),
     'Sessions (memory is resident; shared pages count in each process, so shares need not add up):',
     ...rows,
     outside !== null
@@ -2431,13 +2482,14 @@ export const register: Register = (on, options) => {
   S.cfg = {
     orphanGraceMs: Math.max(2, Number(options.orphanGraceMinutes ?? 10) || 10) * 60_000,
     idleMs: Math.max(10, Number(options.idleMinutes ?? 30) || 30) * 60_000,
-    idleMemBytes: Math.max(50, Number(options.idleMemoryMB ?? 300) || 300) * 1024 ** 2,
+    // 0.7 (M4): automatic (−1/unset) until a profile is known: 300 MB.
+    idleMemBytes: idleMemBytes(options.idleMemoryMB, null).bytes,
     threshold: Math.min(100, Math.max(50, Number(options.threshold ?? 90) || 90)),
     sustainedMs: Math.max(2, Number(options.sustainedMinutes ?? 10) || 10) * 60_000,
     protectedNames: parseProtected(String(options.protectedNames ?? '')),
   }
   S.pacing = options.pacing !== false
-  // 0.4: 0 or unset = automatic (one slot per 8 logical processors, 2 to 6).
+  // 0 or unset = automatic: 0.7 follows cores and RAM once known (defaultSlots), else one per 8 processors, 2 to 6.
   const slots = Math.round(Number(options.heavySlots ?? 0) || 0)
   S.slotsAuto = slots <= 0
   const pacingCpu = Math.min(100, Math.max(50, Number(options.pacingCpu ?? 85) || 85))
@@ -2461,9 +2513,14 @@ export const register: Register = (on, options) => {
   S.nodeCapMB = cap <= 0 ? 0 : Math.min(65_536, Math.max(1024, cap))
   // 0.6 (G1, G6): one process's size (warn, cap) and orphans without the guardian. 0 turns a size off.
   S.closeOrphans = options.closeOrphans !== false
+  // 0.7 (M3/M4): −1 or unset follows the RAM once `applyProfile` knows it; until then the 0.6 fixed sizes.
+  S.sizeOpts = { warn: options.processWarnGB, cap: options.processCapGB, idle: options.idleMemoryMB }
   const sizes = processSizes(options.processWarnGB, options.processCapGB)
   S.processWarnBytes = sizes.warnBytes
   S.processCapMB = sizes.capMB
+  S.warnAuto = sizes.warnAuto
+  S.capAuto = sizes.capAuto
+  S.idleAuto = idleMemBytes(options.idleMemoryMB, null).auto
   C.on = options.crashLog !== false
   C.detail = options.crashLogDetail === 'full' ? 'full' : 'commands'
   C.cap = Math.min(1000, Math.max(250, Math.round(Number(options.crashLogLines ?? 1000) || 1000)))
