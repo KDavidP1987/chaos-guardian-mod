@@ -198,6 +198,6 @@ test('0.6 G5: background runs still going are listed; a BGEND closes only what s
   const tagged = lines.map(l => l.replace(/^(.{13})(RUN|END) (\d+)/, '$1$2 abc:$3'))
   expect(bgInFlight(tagged).length).toBe(2)
   expect(bgInFlight([...lines, L('10:05:00.000', 'BGEND t1 stopped'), L('10:05:00.100', 'BGEND t2 done')])).toEqual([])
-  const note = recoveryNote({ header: { sessionId: '3f2a9c1e-aaaa', inc: 'x', incarnatedAt: T0, pid: 1, created: '1', cwd: '/w' }, lines, endedAt: T0, startedAt: T0 + MIN, path: '/l.log' })
+  const note = recoveryNote({ header: { sessionId: '3f2a9c1e-aaaa', inc: 'x', incarnatedAt: T0, pid: 1, created: '1', cwd: '/w', seq: 1 }, lines, endedAt: T0, startedAt: T0 + MIN, path: '/l.log' })
   expect(note).toContain('Background runs still going then (their output may be cut off; rerun them if they matter): 10:00:00.000 RUN 1 Bash [bg] npm run db:mutants | 10:03:00.000 RUN 3 Bash [bg] npx next build.')
 })

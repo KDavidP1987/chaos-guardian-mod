@@ -15,5 +15,8 @@ for ($i = 0; $i -lt 12 -and $id -gt 0; $i++) {
   if ($n -match '^claude(\.exe)?$') { break }
   $id = [int]$p.ParentProcessId
 }
-$os = Get-CimInstance Win32_OperatingSystem -Property TotalVisibleMemorySize,FreePhysicalMemory
-[pscustomobject]@{ v = 1; os = 'windows'; self = $PID; cores = [Environment]::ProcessorCount; memTotal = [uint64]$os.TotalVisibleMemorySize * 1024; memFree = [uint64]$os.FreePhysicalMemory * 1024; cpuIdle = '0'; cpuStamp = '0'; procs = @($rows) } | ConvertTo-Json -Compress -Depth 4
+$os = Get-CimInstance Win32_OperatingSystem -Property TotalVisibleMemorySize,FreePhysicalMemory,LastBootUpTime
+# 0.7.2 (P3): when the computer started, epoch ms; shared files older than this hold nothing live.
+$boot = $null
+if ($os.LastBootUpTime) { $boot = [DateTimeOffset]::new($os.LastBootUpTime.ToUniversalTime()).ToUnixTimeMilliseconds() }
+[pscustomobject]@{ v = 1; os = 'windows'; self = $PID; cores = [Environment]::ProcessorCount; memTotal = [uint64]$os.TotalVisibleMemorySize * 1024; memFree = [uint64]$os.FreePhysicalMemory * 1024; cpuIdle = '0'; cpuStamp = '0'; boot = $boot; procs = @($rows) } | ConvertTo-Json -Compress -Depth 4

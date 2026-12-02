@@ -8,7 +8,7 @@ import type { Header, Unit } from '../hooks/crashlog'
 
 const T0 = 1_800_000_000_000
 const MIN = 60_000
-const H: Header = { sessionId: '3f2a9c1e-aaaa-bbbb-cccc-1234567890ab', inc: 'mbx1k2', incarnatedAt: T0, pid: 4242, created: '133900000000000000', cwd: 'C:\\dev\\projects\\OpExHQ' }
+const H: Header = { sessionId: '3f2a9c1e-aaaa-bbbb-cccc-1234567890ab', inc: 'mbx1k2', incarnatedAt: T0, pid: 4242, created: '133900000000000000', cwd: 'C:\\dev\\projects\\OpExHQ', seq: 3 }
 const L = (s: string) => lineOf(T0, s)
 
 test('slug: basename + hash; two folders with one name stay apart; odd characters sanitized', () => {
@@ -19,7 +19,7 @@ test('slug: basename + hash; two folders with one name stay apart; odd character
 })
 
 test('names: only the three kinds of a unit parse; anything else is never touched', () => {
-  expect(parseLogName('3f2a-x.mbx1k2.log')).toEqual({ sessionId: '3f2a-x', inc: 'mbx1k2', kind: 'log' })
+  expect(parseLogName('3f2a-x.mbx1k2.log')).toEqual({ sessionId: '3f2a-x', inc: 'mbx1k2', kind: 'log', copy: 'a' })
   expect(parseLogName('3f2a-x.mbx1k2.out.log')?.kind).toBe('out')
   expect(parseLogName('3f2a-x.mbx1k2.recovered')?.kind).toBe('marker')
   for (const bad of ['../x.a.log', 'x.a.txt', 'x.log', 'x y.a.log', 'x.A.log']) expect(parseLogName(bad)).toBe(null)

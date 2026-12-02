@@ -125,10 +125,12 @@ test('job keeper: the band counts the job’s CPU, ended processes included, and
   push(keeper(100, T0))
   await $.session.start({ cwd: '/work/my-project', surface: 'terminal', isInteractive: true } as any)
   const args = spawned[0] ?? []
-  expect(String(args[args.length - 7]).endsWith('keeper-windows.ps1')).toBe(true)
+  expect(String(args[args.length - 8]).endsWith('keeper-windows.ps1')).toBe(true)
   // 0.4: the fifth argument is AllowBreakaway, off by default (Git Bash's children stay in the job). 0.6 (G1): then
   // the per-process cap and the warning size, in MB. 0.7 (M3): automatic from whoami's 16 GB: 25 % → 4 GB, 12.5 % → 2 GB.
-  expect(args.slice(-6)).toEqual(['100', ft(T0 - 60 * MIN), '15', '0', '4096', '2048'])
+  // 0.7.2 (P2): last, the crash log files the keeper flushes.
+  expect(args.slice(-7, -1)).toEqual(['100', ft(T0 - 60 * MIN), '15', '0', '4096', '2048'])
+  expect(String(args[args.length - 1]).split('|').length).toBe(4)
   await clock.advance(1_000)
   await clock.advance(4 * MIN + 30_000)
   // Between the two samples the dev server (310) used no CPU, but the job counted 90 s: short commands that ended.
@@ -392,7 +394,7 @@ test('0.7 M1-M5: the keeper cap follows whoami\'s RAM and stays; slots, warning 
   })
   await $.session.start({ cwd: '/work/my-project', surface: 'terminal', isInteractive: true } as any)
   // whoami: 4 threads, 16 GB → cap 4 GB, warning 2 GB; memory alone brings the slots to 1.
-  expect((spawned[0] ?? []).slice(-2)).toEqual(['4096', '2048'])
+  expect((spawned[0] ?? []).slice(-3, -1)).toEqual(['4096', '2048'])
   const before = String(((await $.command.run({ command: 'pace', args: '' } as any)) as { text?: string }).text)
   expect(before).toContain('This computer: 4 threads, 16 GB RAM → 1 heavy at once (automatic), big-process warning 2 GB (automatic), cap 4 GB (automatic), idle flag 300 MB (automatic)')
   // The snapshots report 64 GB (a different reading): slots and warning follow, the running keeper's cap does not.
@@ -413,8 +415,8 @@ test('0.7 M3/M5: sizes and slots set by the person stay as set, whatever the RAM
     await new Promise<void>(() => undefined)
   })
   await $.session.start({ cwd: '/work/my-project', surface: 'terminal', isInteractive: true } as any)
-  expect((spawned[0] ?? []).slice(-2)).toEqual(['16384', '8192'])
-  const text = String(((await $.command.run({ command: 'pace', args: '' } as any)) as { text?: string }).text)
+  expect((spawned[0] ?? []).slice(-3, -1)).toEqual(['16384', '8192'])
+  const text =String(((await $.command.run({ command: 'pace', args: '' } as any)) as { text?: string }).text)
   expect(text).toContain('This computer: 4 threads, 16 GB RAM → 5 heavy at once (setting), big-process warning 8 GB (setting), cap 16 GB (setting)')
 })
 
@@ -431,8 +433,8 @@ test('0.7 (code r1 #1/#3): no usable size → the 0.6 values, labelled as defaul
     await new Promise<void>(() => undefined)
   })
   await $.session.start({ cwd: '/work/my-project', surface: 'terminal', isInteractive: true } as any)
-  expect((spawned[0] ?? []).slice(-2)).toEqual(['16384', '8192'])
-  const none = String(((await $.command.run({ command: 'pace', args: '' } as any)) as { text?: string }).text)
+  expect((spawned[0] ?? []).slice(-3, -1)).toEqual(['16384', '8192'])
+  const none =String(((await $.command.run({ command: 'pace', args: '' } as any)) as { text?: string }).text)
   expect(none).toContain('This computer: size not read yet → 2 heavy at once (default until the size is read), big-process warning 8 GB (default until the size is read), cap 16 GB (default: the size was not read before the session started)')
   await clock.advance(1_000)
   // 128 GB: the warning follows (16 GB), the running keeper's cap stays the fallback and is labelled so.

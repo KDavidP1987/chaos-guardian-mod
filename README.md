@@ -230,7 +230,8 @@ session keeps a short log of what it ran:
 14:03:40.002 MEM commit 91%
 ```
 
-- **Where:** `~/.claude/chaos-guardian/logs/<folder>-<hash>/<session>.<n>.log`, one per session (and per reload),
+- **Where:** `~/.claude/chaos-guardian/logs/<folder>-<hash>/<session>.<n>.log` (and its second copy `.b.log`),
+  one per session (and per reload),
   the newest 1,000 lines (setting). The ten newest logs per folder are kept; an unreported crash's log for 30 days.
 - **Cost:** the log is kept in memory and the file rewritten at most every 2 seconds, plus once just before each
   command starts, so a command that was running at a crash is on disk. Nothing goes into Claude's context while
@@ -240,6 +241,16 @@ session keeps a short log of what it ran:
   stopped, what was still running (background runs too, whose output may be cut off), the last steps and the
   log's path. You get a toast. Each crash is reported
   once.
+- **Power cuts:** a file still in Windows' write cache when the power goes is left at its new length with every
+  byte zero. So the log is written to two copies in turn (`<n>.log` and `<n>.b.log`), and the next session reads
+  the newer one that is intact. On Windows the session's job keeper also asks Windows once a second to write both
+  copies to disk (best effort: a flush that meets the file mid-write is skipped until the next second), so usually
+  only the last few seconds of lines are lost. Without the keeper (macOS, or **Job accounting** off) the two copies
+  are the only protection: if both were still in the cache, the log is lost. Only the start and end of each copy
+  are checked for damage; a zeroed line in between is left out when the log is read. A log lost that way is
+  named in the next session's note, so the crash is never passed over in silence. Pacing files written before the
+  computer last started hold nothing, because every process they name is gone. A zeroed pacing file from before
+  the restart is noted once in the status band and the log, and counts as free.
 - **Lines:** `RUN`/`END` (command, exit, seconds; `[bg]` for background, `[agent …]` for sub-agents), `EDIT`
   (Write/Edit and the path), `PROMPT` (a marker only), `TURN-END`, `PACE` (refusals), `MEM` (commit share),
   `CLEAN-END`.

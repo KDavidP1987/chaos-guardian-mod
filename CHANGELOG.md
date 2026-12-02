@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.2 (2026-12-02)
+
+Fixes from a power cut (user report 12-02). Every guardian file being written when the power went was left at its
+length with every byte zero: two sessions' crash logs, which were exactly the logs needed, and several pacing files.
+
+- **The crash log survives a power cut.** It is written to two copies in turn (`.log`, `.b.log`), each with a write
+  number, and the next session reads the newest copy that is intact. A copy with a zeroed part is never used. On
+  Windows the session's job keeper asks Windows once a second to write the log files to disk (FlushFileBuffers,
+  best effort), so usually only the last few seconds of lines are lost. Without the keeper (macOS, or Job accounting off) the second copy is
+  the only protection.
+- **A lost log is named.** When every copy of a crashed session's log was zeroed, and the log predates the last
+  restart (or is over 10 minutes old when the restart time is unknown), the next session's note says so and points
+  at the project's own records, instead of saying nothing.
+- **Pacing files from before the last restart hold nothing.** A heavy-slot file written before the computer last
+  started counts as free, because every process it names is gone. Before, a zeroed one read as "cannot be read":
+  it held every heavy slot for up to 4 hours unless removed by hand. A zeroed one is noted once in the status band and the log. One
+  written since the restart that cannot be read still holds, as before. The boot time comes from the session-start
+  reading (Windows `LastBootUpTime`, macOS `kern.boottime`).
+
 ## 0.7.1 (2026-12-02)
 
 - **The small form a refusal offers now runs.** After a heavy test run was refused, running exactly what the

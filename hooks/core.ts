@@ -15,6 +15,20 @@ export type Raw = {
   procs: Proc[]
   /** pid → is a Claude process (from the command line, which is not kept). */
   claude: Set<number>
+  /** 0.7.2 (P3): when the computer started, epoch ms; absent or null when the sampler did not say. */
+  bootMs?: number | null
+}
+
+/** 0.7.2 (P3): a boot time only when plausible: a whole number of ms, in the past, within ten years. */
+export function asBootMs(v: unknown, now: number): number | null {
+  if (typeof v !== 'number' || !Number.isInteger(v)) return null
+  return v > 0 && v <= now && now - v < 10 * 365 * 24 * 60 * 60_000 ? v : null
+}
+
+/** macOS `kern.boottime` text (`{ sec = 1796240633, usec = 500000 } Wed Dec  2 …`) → epoch ms, or null. */
+export function parseBootTime(text: string): number | null {
+  const m = text.match(/\bsec\s*=\s*(\d{1,12})\b/)
+  return m ? Number(m[1]) * 1000 : null
 }
 
 export const IDLE_CPU_CORE_PCT = 0.1
@@ -51,7 +65,7 @@ export const fileTimeToMs = (ticks: string) => {
 export function parseWindows(text: string): Raw {
   const o = JSON.parse(text.trim()) as {
     v: number; os: string; self: number; cores: number; memTotal: number; memFree: number
-    cpuIdle: string; cpuStamp: string; procs: unknown[]
+    cpuIdle: string; cpuStamp: string; procs: unknown[]; boot?: unknown
   }
   if (o.v !== 1 || o.os !== 'windows' || !Array.isArray(o.procs) || !(o.cores > 0) || !(o.memTotal > 0)) {
     throw new Error('not a chaos-guardian windows sample')
@@ -75,6 +89,7 @@ export function parseWindows(text: string): Raw {
     os: 'windows', self: Number(o.self), cores: o.cores, memTotal: o.memTotal,
     memUsed: Math.max(0, o.memTotal - (Number(o.memFree) || 0)),
     cpuIdleRaw: String(o.cpuIdle), cpuStampRaw: String(o.cpuStamp), procs, claude,
+    bootMs: typeof o.boot === 'number' ? o.boot : null,
   }
 }
 
@@ -92,12 +107,14 @@ export function parseMac(text: string): Raw {
   let memTotal = 0
   let page = 4096
   let cpuIdle: string | null = null
+  let bootMs: number | null = null
   const vm: Record<string, number> = {}
   const procs: Proc[] = []
   const args = new Map<number, string>()
   for (const line of text.split(/\r?\n/)) {
     if (line.startsWith('self ')) self = Number(line.slice(5))
     else if (line.startsWith('cores ')) cores = Number(line.slice(6))
+    else if (line.startsWith('boot ')) bootMs = parseBootTime(line.slice(5))
     else if (line.startsWith('memtotal ')) memTotal = Number(line.slice(9))
     else if (line.startsWith('pagesize ')) page = Number(line.slice(9)) || page
     else if (line.startsWith('cpuidle ')) cpuIdle = Number.isFinite(Number(line.slice(8))) && line.slice(8).trim() !== '' ? line.slice(8).trim() : null
@@ -129,7 +146,7 @@ export function parseMac(text: string): Raw {
     else if (isClaudeName(p.name, a)) claude.add(p.pid)
   }
   const used = ((vm['active'] ?? 0) + (vm['wired down'] ?? 0) + (vm['occupied by compressor'] ?? 0)) * page
-  return { os: 'macos', self, cores, memTotal, memUsed: Math.min(used, memTotal), cpuIdleRaw: cpuIdle, cpuStampRaw: null, procs, claude }
+  return { os: 'macos', self, cores, memTotal, memUsed: Math.min(used, memTotal), cpuIdleRaw: cpuIdle, cpuStampRaw: null, procs, claude, bootMs }
 }
 
 // ── trees ───────────────────────────────────────────────────────────────────────────────────────────────────────

@@ -18,7 +18,9 @@ export const OUT_LINES = 200
 export const OUT_MAX_CHARS = 2 * 1024 * 1024
 
 /** File names a log folder may hold; anything else is never read, pruned or built into a path (C2). */
-export const LOG_NAME = /^([A-Za-z0-9_-]{1,64})\.([a-z0-9]{1,16})(\.out\.log|\.log|\.recovered)$/
+// 0.7.2 (P1): `.b.log` and `.b.out.log` are the second copy of each, written in turn with the first, so a power cut
+// that zeroes the file being written leaves the other.
+export const LOG_NAME = /^([A-Za-z0-9_-]{1,64})\.([a-z0-9]{1,16})(\.b\.out\.log|\.out\.log|\.b\.log|\.log|\.recovered)$/
 
 // ── names ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -40,10 +42,51 @@ export function slugOf(cwd: string): string {
 }
 
 /** One log folder entry, from its name: the session id, the incarnation and which file of the unit it is. */
-export function parseLogName(name: string): { sessionId: string; inc: string; kind: 'log' | 'out' | 'marker' } | null {
+export function parseLogName(name: string): { sessionId: string; inc: string; kind: 'log' | 'out' | 'marker'; copy: 'a' | 'b' } | null {
   const m = name.match(LOG_NAME)
   if (!m) return null
-  return { sessionId: m[1]!, inc: m[2]!, kind: m[3] === '.log' ? 'log' : m[3] === '.out.log' ? 'out' : 'marker' }
+  const ext = m[3]!
+  const kind = ext.endsWith('.out.log') ? 'out' : ext.endsWith('.log') ? 'log' : 'marker'
+  return { sessionId: m[1]!, inc: m[2]!, kind, copy: ext.startsWith('.b.') ? 'b' : 'a' }
+}
+
+// ── copies (0.7.2, P1) ──────────────────────────────────────────────────────────────────────────────────────────
+
+/** The copy (`a` = `.log`, `b` = `.b.log`) the next write goes to: the one the last write did not use. */
+export const nextCopy = (seq: number): 'a' | 'b' => (seq % 2 === 1 ? 'a' : 'b')
+
+/** One copy of a log as read back: its text (or a head of it), and when it was written. */
+export type Copy = { name: string; text: string; mtimeMs: number }
+
+/** A copy with any NUL in it was cut by a power loss (a log line never holds one): whole or partly zeroed. */
+export const isDamaged = (text: string) => text.includes('\0')
+
+/**
+ * Which copy to trust (P1): the one with a parsing header and the highest write number, the newer file on a tie.
+ * A copy with a NUL in what was read (`text`: its head and tail), or whose header does not parse, is never chosen.
+ * `lost` when no copy can be chosen and every copy there is damaged.
+ */
+export function pickCopy(copies: readonly Copy[]): { chosen: Copy | null; lost: boolean } {
+  let best: { c: Copy; seq: number } | null = null
+  for (const c of copies) {
+    if (isDamaged(c.text)) continue
+    const h = parseHeader(c.text.split('\n', 1)[0] ?? '')
+    if (h === null) continue
+    if (best === null || h.seq > best.seq || (h.seq === best.seq && c.mtimeMs > best.c.mtimeMs)) best = { c, seq: h.seq }
+  }
+  return { chosen: best?.c ?? null, lost: best === null && copies.length > 0 && copies.every(c => isDamaged(c.text)) }
+}
+
+/** The newest output file (`.out.log` / `.b.out.log`) with no NUL in it; these have no header. */
+export function pickOut(copies: readonly Copy[]): Copy | null {
+  return [...copies].filter(c => c.text !== '' && !isDamaged(c.text)).sort((a, b) => b.mtimeMs - a.mtimeMs)[0] ?? null
+}
+
+/** The note for a crash whose log was lost (P4): said once, so a power cut is never silent. */
+export function lostNote(sessionIds: readonly string[]): string {
+  const ids = sessionIds.slice(0, 3).map(s => s.slice(0, 8)).join(', ')
+  const n = sessionIds.length
+  return `chaos-guardian: ${n === 1 ? 'an earlier session' : `${n} earlier sessions`} in this folder (${ids}) stopped without a clean exit, and ${n === 1 ? 'its crash log was' : 'their crash logs were'} lost: the computer stopped (a power cut or hard reset) before the file reached the disk, so it was left as zero bytes. There is nothing to recover from ${n === 1 ? 'it' : 'them'}; check the project's own state (git status, handoff notes) instead.`
 }
 
 // ── lines ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -118,21 +161,23 @@ export function pushOut(blocks: readonly string[], block: string, maxChars = OUT
 
 // ── header ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
-export type Header = { sessionId: string; inc: string; incarnatedAt: number; pid: number | null; created: string | null; cwd: string }
+/** `seq`: the write's number (0.7.2, P1), counting from 1; 0 in logs written before 0.7.2. */
+export type Header = { sessionId: string; inc: string; incarnatedAt: number; pid: number | null; created: string | null; cwd: string; seq: number }
 
-/** `chaos-guardian crash log v1 · session <id> · inc <inc> · incarnated <ISO ms> · pid <pid|?> <created> · cwd <cwd>` (V3). */
+/** `chaos-guardian crash log v1 · session <id> · inc <inc> · seq <n> · incarnated <ISO ms> · pid <pid|?> <created> · cwd <cwd>` (V3, P1). */
 export function headerOf(h: Header): string {
   const proc = h.pid === null ? 'pid ? -' : `pid ${h.pid} ${(h.created ?? '-').replace(/\s+/g, '_')}`
-  return `chaos-guardian crash log v1 · session ${h.sessionId} · inc ${h.inc} · incarnated ${new Date(h.incarnatedAt).toISOString()} · ${proc} · cwd ${clip(h.cwd, 400)}`
+  return `chaos-guardian crash log v1 · session ${h.sessionId} · inc ${h.inc} · seq ${h.seq} · incarnated ${new Date(h.incarnatedAt).toISOString()} · ${proc} · cwd ${clip(h.cwd, 400)}`
 }
 
+/** Reads a header; one without `seq` (before 0.7.2) is seq 0. */
 export function parseHeader(line: string): Header | null {
-  const m = line.match(/^chaos-guardian crash log v1 · session ([A-Za-z0-9_-]{1,64}) · inc ([a-z0-9]{1,16}) · incarnated (\S+) · pid (\?|\d+) (\S+) · cwd (.*)$/)
+  const m = line.match(/^chaos-guardian crash log v1 · session ([A-Za-z0-9_-]{1,64}) · inc ([a-z0-9]{1,16})(?: · seq (\d{1,15}))? · incarnated (\S+) · pid (\?|\d+) (\S+) · cwd (.*)$/)
   if (!m) return null
-  const at = Date.parse(m[3]!)
+  const at = Date.parse(m[4]!)
   if (!Number.isFinite(at)) return null
-  const pid = m[4] === '?' ? null : Number(m[4])
-  return { sessionId: m[1]!, inc: m[2]!, incarnatedAt: at, pid, created: pid === null || m[5] === '-' ? null : m[5]!.replace(/_/g, ' '), cwd: m[6]! }
+  const pid = m[5] === '?' ? null : Number(m[5])
+  return { sessionId: m[1]!, inc: m[2]!, seq: m[3] === undefined ? 0 : Number(m[3]), incarnatedAt: at, pid, created: pid === null || m[6] === '-' ? null : m[6]!.replace(/_/g, ' '), cwd: m[7]! }
 }
 
 /** The whole file: header, then the ring, each line ending in a newline. */
@@ -146,7 +191,8 @@ export function parseLog(text: string): { header: Header; lines: string[] } | nu
   if (end < 0) return null
   const all = text.slice(0, end).split('\n')
   const header = parseHeader(all[0] ?? '')
-  return header === null ? null : { header, lines: all.slice(1) }
+  // 0.7.2 (P1): a line a power cut zeroed (any NUL in it) is dropped, not shown.
+  return header === null ? null : { header, lines: all.slice(1).filter(l => !l.includes('\0')) }
 }
 
 const kindOf = (line: string) => line.slice(13).split(' ', 1)[0] ?? ''

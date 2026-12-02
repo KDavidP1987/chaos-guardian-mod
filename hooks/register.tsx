@@ -7,6 +7,7 @@ import {
   breakdownText, cpuBreakdown, keeperIntervals, LATE_COOLDOWN_MS, lateDecision,
   keeperAt, keeperCpu, keeperMachineCpu, keeperStart, keyOf, loadOf, minutes, nextSnapshot, outsideSessions,
   parseKeeper, parseMac, parseProtected, parseWindows, pct, sessionTree, shortId, sustained, treeOf, withoutNested,
+  asBootMs,
 } from './core'
 import type { GuardianConfig, KeeperReading, Raw } from './core'
 import {
@@ -29,10 +30,10 @@ import type { Big, Profile } from './memguard'
 import { cacheOpText, isMissingBrowser, missingBrowserText, playwrightCacheOp } from './sharedcache'
 import type { CacheOp } from './sharedcache'
 import {
-  LOG_NAME, OUT_LINES, SCAN_UNITS, clip, exitOf, isClean, isCrash, lineOf, mask, parseHeader, parseLog, parseLogName,
-  pruneNames, pushOut, pushRing, recoveryNote, render, slugOf, tagRuns, tailOf,
+  LOG_NAME, NO_PID_GRACE_MS, OUT_LINES, SCAN_UNITS, clip, exitOf, isClean, isCrash, lineOf, lostNote, mask, nextCopy, parseHeader, parseLog,
+  parseLogName, pickCopy, pickOut, pruneNames, pushOut, pushRing, recoveryNote, render, slugOf, tagRuns, tailOf,
 } from './crashlog'
-import type { Alive, Header, Unit } from './crashlog'
+import type { Alive, Copy, Header, Unit } from './crashlog'
 import {
   CAUTIOUS_MAX, CAUTIOUS_REARM_MS, DIRECT_RUNNERS, STRAY_DELAY_MS, capRefusal, capRetryText, isMemoryStop, lateCallCount, memstopBackoffMs,
   memstopCautiousText, memstopContext, memstopDecision, memstopHighText, memstopObserve, memstopResumeText, stopLabel,
@@ -89,6 +90,10 @@ const S = {
   processCapMB: 16 * 1024,
   /** 0.7 (M1): the computer's size (whoami at start, then every valid snapshot); null until known. */
   profile: null as Profile | null,
+  /** 0.7.2 (P3): when the computer started (whoami at start); a heavy file older than this holds nothing live. */
+  bootMs: null as number | null,
+  /** 0.7.2 (P3): heavy slots already reported as lost in a crash (said once each). */
+  lostSlots: new Set<number>(),
   /** 0.7: the size settings as the person set them, resolved against `profile` by `applyProfile`. */
   sizeOpts: { warn: undefined as unknown, cap: undefined as unknown, idle: undefined as unknown },
   warnAuto: true,
@@ -427,6 +432,7 @@ async function discoverRoot($: Engine) {
   const got = await runSampler($, S.isWindows ? 'whoami-windows.ps1' : 'macos.sh')
   // 0.7 (M1, p2 #1/#3): the computer's size before the keeper starts, so its cap follows the RAM.
   if (got !== null) applyProfile(asProfile(got.raw.cores, got.raw.memTotal))
+  if (got !== null) S.bootMs = asBootMs(got.raw.bootMs, await $.clock.now()) ?? S.bootMs
   const root = got === null ? null : findRoot(got.raw)
   S.root = root
   await update($, rootAtom, () => (root === null ? 'none' : 'found'))
@@ -449,7 +455,9 @@ function startKeeper($: Engine) {
     try {
       // 0.6 (G1): the per-process cap and the warning size, in MB (0 = off).
       const warnMB = String(Math.round(S.processWarnBytes / 1024 ** 2))
-      const child = $.process.spawn({ argv: [...argv('keeper-windows.ps1'), String(root.pid), root.created, String(KEEPER_EVERY_SEC), S.allowBreakaway ? '1' : '0', String(S.processCapMB), warnMB] })
+      // 0.7.2 (P2): the crash log's files, flushed to disk by the keeper once a second.
+      const flushPaths = C.on && C.path !== '' ? [C.path, C.pathB, C.outPath, C.outPathB].map(p => p.replace(/\//g, '\\')).join('|') : ''
+      const child = $.process.spawn({ argv: [...argv('keeper-windows.ps1'), String(root.pid), root.created, String(KEEPER_EVERY_SEC), S.allowBreakaway ? '1' : '0', String(S.processCapMB), warnMB, flushPaths] })
       for await (const chunk of child) {
         if (chunk.stream !== 'stdout') continue
         buffer += chunk.text
@@ -867,6 +875,16 @@ async function seenFiles($: Engine, at: number): Promise<SeenFile[]> {
     const n = Number(m[1])
     if (n === S.slot) continue
     const parsed = asHeavyFile(await readJson($, heavyFile(base, n)), at)
+    // 0.7.2 (P3): written before the computer last started, so every process it names is gone: it holds nothing.
+    // Unreadable as well (a power cut zeroed it): said once, so a reset slot is never a mystery.
+    if (S.bootMs !== null && en.mtimeMs < S.bootMs) {
+      if (parsed === null && !S.lostSlots.has(n)) {
+        S.lostSlots.add(n)
+        logLine($, `LOST heavy slot ${n}`)
+        await note($, `heavy slot ${n}: its file was lost in a crash (before the computer last started); it counts as free`, at, 10 * 60_000)
+      }
+      continue
+    }
     let file: HeavyFile | 'unreadable' = parsed ?? 'unreadable'
     if (file === 'unreadable') {
       // A write in progress: read once more (E2).
@@ -968,6 +986,8 @@ async function heavyReusable($: Engine, n: number, at: number): Promise<boolean>
   const base = await folder($)
   if (base === null || !(await $.fs.exists(heavyFile(base, n)))) return true
   const entry = (await $.fs.list(heavyDir(base))).find(e => e.name === `slot-${pad(n)}.json`)
+  // 0.7.2 (P3): a file from before the computer last started holds nothing live.
+  if (S.bootMs !== null && entry !== undefined && entry.mtimeMs < S.bootMs) return true
   const f = asHeavyFile(await readJson($, heavyFile(base, n)), at)
   if (f === null) return at - (entry?.mtimeMs ?? 0) > UNKNOWN_CAP_MS
   if (S.record !== null && f.sessionId === S.record.sessionId) return true
@@ -2250,6 +2270,11 @@ const C = {
   dir: '',
   path: '',
   outPath: '',
+  /** 0.7.2 (P1): the second copies; writes alternate (`seq` odd → `path`, even → `pathB`), so one survives a cut. */
+  pathB: '',
+  outPathB: '',
+  seq: 0,
+  outSeq: 0,
   header: null as Header | null,
   lines: [] as string[],
   out: [] as string[],
@@ -2284,11 +2309,13 @@ function logWrite($: Engine): Promise<boolean> {
         C.lines = pushRing(C.lines, lineOf(Date.now(), `LOGFAIL ${C.gap}`), C.cap)
         C.gap = 0
       }
-      const header = { ...C.header, pid: S.root?.pid ?? null, created: S.root?.created ?? null }
+      const seq = ++C.seq
+      const header = { ...C.header, seq, pid: S.root?.pid ?? null, created: S.root?.created ?? null }
       try {
-        await $.fs.write(C.path, render(header, C.lines))
+        await $.fs.write(nextCopy(seq) === 'a' ? C.path : C.pathB, render(header, C.lines))
         if (C.isOutDirty && C.detail === 'full') {
-          await $.fs.write(C.outPath, C.out.join('\n') + '\n')
+          const outSeq = ++C.outSeq
+          await $.fs.write(nextCopy(outSeq) === 'a' ? C.outPath : C.outPathB, C.out.join('\n') + '\n')
           C.isOutDirty = false
         }
         C.fails = 0
@@ -2350,7 +2377,15 @@ async function aliveCheck($: Engine, at: number): Promise<Alive> {
   return (pid, created) => procs.some(p => p.pid === pid && (created === null || p.created === created))
 }
 
-type Found = { sessionId: string; inc: string; files: string[]; log?: { name: string; mtimeMs: number; size: number }; hasMarker: boolean; header?: Header; last?: string }
+type LogEntry = { name: string; mtimeMs: number; size: number }
+/**
+ * One incarnation's files. `log` is the copy to trust (0.7.2, P1: of `.log` / `.b.log`, by pickCopy), or with `lost`
+ * the newest copy, every copy having been damaged by a power cut. `logs` and `outs` are every copy there.
+ */
+type Found = {
+  sessionId: string; inc: string; files: string[]; log?: LogEntry; logs: LogEntry[]; outs: LogEntry[]; hasMarker: boolean
+  header?: Header; last?: string; lost?: boolean
+}
 
 /** The log folder as units, one per incarnation, newest first, headers and last lines read (Q7, V4). */
 /** `limit`: how many of the newest logs are read (recovery: SCAN_UNITS; pruning: all, code review r1 #2). */
@@ -2361,26 +2396,46 @@ async function scanLogs($: Engine, limit: number): Promise<Found[]> {
     const p = parseLogName(en.name)
     if (p === null) continue
     const key = `${p.sessionId}.${p.inc}`
-    const u = units.get(key) ?? { sessionId: p.sessionId, inc: p.inc, files: [], hasMarker: false }
+    const u = units.get(key) ?? { sessionId: p.sessionId, inc: p.inc, files: [], logs: [], outs: [], hasMarker: false }
     u.files.push(en.name)
-    if (p.kind === 'log') u.log = { name: en.name, mtimeMs: en.mtimeMs, size: en.size }
+    const entry = { name: en.name, mtimeMs: en.mtimeMs, size: en.size }
+    if (p.kind === 'log') u.logs.push(entry)
+    if (p.kind === 'out') u.outs.push(entry)
     if (p.kind === 'marker') u.hasMarker = true
     units.set(key, u)
   }
-  const withLog = [...units.values()].filter(u => u.log !== undefined).sort((a, b) => b.log!.mtimeMs - a.log!.mtimeMs).slice(0, limit)
+  const newestOf = (u: Found) => Math.max(...u.logs.map(l => l.mtimeMs))
+  const withLog = [...units.values()].filter(u => u.logs.length > 0).sort((a, b) => newestOf(b) - newestOf(a)).slice(0, limit)
   for (const u of withLog) {
-    try {
-      const head = String(await $.fs.read(`${C.dir}/${u.log!.name}`, { offset: 0, length: 1024 }))
-      u.header = parseHeader(head.split('\n', 1)[0] ?? '') ?? undefined
-      const tail = String(await $.fs.read(`${C.dir}/${u.log!.name}`, { offset: Math.max(0, u.log!.size - 1024), length: 1024 }))
-      const complete = tail.slice(0, tail.lastIndexOf('\n'))
+    // Each copy's head and tail: the header comes from the head; a NUL in either marks the copy damaged (P1).
+    const copies: (Copy & { entry: LogEntry; tail: string })[] = []
+    let unread = 0
+    for (const l of u.logs) {
+      try {
+        const head = String(await $.fs.read(`${C.dir}/${l.name}`, { offset: 0, length: 1024 }))
+        const tail = String(await $.fs.read(`${C.dir}/${l.name}`, { offset: Math.max(0, l.size - 1024), length: 1024 }))
+        copies.push({ name: l.name, text: head + tail, mtimeMs: l.mtimeMs, entry: l, tail })
+      } catch {
+        // A copy that cannot be read is left out; the other may still be read. It is not known to be damaged, so
+        // the unit is never called lost while one is unread (Codex 0.7.2 r1).
+        unread++
+      }
+    }
+    const { chosen, lost } = pickCopy(copies)
+    const picked = copies.find(c => c === chosen)
+    if (picked !== undefined) {
+      u.log = picked.entry
+      u.header = parseHeader(picked.text.split('\n', 1)[0] ?? '') ?? undefined
+      const complete = picked.tail.slice(0, picked.tail.lastIndexOf('\n'))
       u.last = complete.split('\n').pop() ?? ''
-    } catch {
-      u.header = undefined
+    } else {
+      // No copy to trust: the newest stands for the unit (sorting, pruning); `lost` when a power cut zeroed them all.
+      u.log = [...u.logs].sort((a, b) => b.mtimeMs - a.mtimeMs)[0]
+      if (lost && unread === 0) u.lost = true
     }
   }
   // Units without a log (a stray marker or out file) are kept for pruning only.
-  return [...withLog, ...[...units.values()].filter(u => u.log === undefined)]
+  return [...withLog, ...[...units.values()].filter(u => u.logs.length === 0)]
 }
 
 /**
@@ -2398,7 +2453,9 @@ async function crashInit($: Engine, cwd: string, sessionId: string, startedAt: n
   C.dir = dir
   C.path = `${dir}/${sessionId}.${S.inc}.log`
   C.outPath = `${dir}/${sessionId}.${S.inc}.out.log`
-  C.header = { sessionId, inc: S.inc, incarnatedAt: startedAt, pid: null, created: null, cwd }
+  C.pathB = `${dir}/${sessionId}.${S.inc}.b.log`
+  C.outPathB = `${dir}/${sessionId}.${S.inc}.b.out.log`
+  C.header = { sessionId, inc: S.inc, incarnatedAt: startedAt, pid: null, created: null, cwd, seq: 0 }
   await Promise.race([logWrite($), $.clock.sleep(2_000)]).catch(() => undefined)
 }
 
@@ -2424,6 +2481,18 @@ async function crashStart($: Engine, cwd: string, sessionId: string, startedAt: 
       if (S.isInteractive) $.ui.toast('chaos-guardian: the last session here crashed; Claude has the log')
     }
   }
+  // 0.7.2 (P4): logs a power cut zeroed (every copy) are named once, not passed over in silence. Another session's
+  // only (a reload of this one continues its own log), and only with evidence the computer stopped since it was
+  // written: it predates the last boot, or with no boot time known it is older than NO_PID_GRACE_MS (Codex r1).
+  const stoppedSince = (u: Found) => (S.bootMs !== null ? u.log!.mtimeMs < S.bootMs : at - u.log!.mtimeMs > NO_PID_GRACE_MS)
+  // Duplicates across sessions starting together are possible (no atomic create in the file API), as for crash notes.
+  const lostUnits = units.filter(u => u.lost === true && !u.hasMarker && u.sessionId !== sessionId && stoppedSince(u)).slice(0, 5)
+  if (lostUnits.length > 0) {
+    // The markers only once the note is in: a failed append is tried again by the next session (Codex r2).
+    const told = await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: lostNote(lostUnits.map(u => u.sessionId)) }] } }).then(() => true, () => false)
+    if (told) for (const u of lostUnits) await $.fs.write(`${dir}/${u.sessionId}.${u.inc}.recovered`, JSON.stringify({ v: 1, by: sessionId, at, lost: true })).catch(() => undefined)
+    logLine($, `LOST ${lostUnits.map(u => `${u.sessionId.slice(0, 8)}.${u.inc}`).join(' ')}`)
+  }
   // A reload of this same process: continue its log (Y1). A new process starts an empty body.
   const root = S.root
   const same = root === null ? [] : units.filter(u => u.sessionId === sessionId && u.header?.pid === root.pid && u.header?.created === root.created)
@@ -2434,8 +2503,12 @@ async function crashStart($: Engine, cwd: string, sessionId: string, startedAt: 
       // Older lines first, their ids tagged; this incarnation's numbering is untouched (code review r2 #1).
       C.lines = [...tagRuns(got.lines, got.header.inc), ...C.lines].slice(-C.cap)
       // Its output file (detail "full") comes along before it goes (code review r4 #1).
-      const outName = newest.files.find(f => f.endsWith('.out.log'))
-      const oldOut = outName === undefined ? '' : String(await $.fs.read(`${dir}/${outName}`).catch(() => '')).trimEnd()
+      // 0.7.2 (P1): of its two output copies, the newest undamaged one.
+      const outCopies: Copy[] = []
+      for (const o of newest.outs) outCopies.push({ name: o.name, text: String(await $.fs.read(`${dir}/${o.name}`).catch(() => '')), mtimeMs: o.mtimeMs })
+      const outPick = pickOut(outCopies)
+      const outName = outPick?.name
+      const oldOut = outPick === null ? '' : outPick.text.trimEnd()
       if (oldOut !== '') {
         C.out = [oldOut, ...C.out]
         C.isOutDirty = true
@@ -2464,7 +2537,8 @@ async function prune($: Engine) {
       isLive: u.header?.pid != null && alive(u.header.pid, u.header.created ?? null) !== false,
       isUnrecoveredCrash: u.header !== undefined && u.last !== undefined && !u.hasMarker && !isClean([u.last]),
     }))
-  const names = [...pruneNames(list, at), ...C.seededFrom].filter(n => LOG_NAME.test(n) && n !== `${own}.log` && n !== `${own}.out.log`)
+  const mine = new Set([`${own}.log`, `${own}.out.log`, `${own}.b.log`, `${own}.b.out.log`])
+  const names = [...pruneNames(list, at), ...C.seededFrom].filter(n => LOG_NAME.test(n) && !mine.has(n))
   if (names.length === 0) return
   const paths = names.map(n => `${C.dir}/${n}`)
   // Paths go as arguments (each name checked against LOG_NAME, and the script checks again); ~60 at most.

@@ -22,8 +22,22 @@
 #     assigned: n, failed: n, pids: [current member pids], unread: [members whose working set could not be read],
 #     big: [{ pid, commit: bytes }] (largest first, at most 8), cap: MB set (0 = none), capErr: "<why>" when it failed }
 # On a failure before the first line: { v: 1, error: "<what>" }, exit code 1. Reads processes; changes nothing else.
-param([int]$RootPid, [string]$RootCreated, [int]$EverySec = 15, [int]$AllowBreakaway = 0, [int]$ProcessCapMB = 0, [int]$WarnMB = 0)
+#
+# 0.7.2 (P2): <FlushPaths> is a '|'-separated list of the session's crash log files. Once a second the keeper asks
+# Windows to write each one's cached data to disk (FlushFileBuffers). The mod rewrites its log with no flush, and a
+# power cut otherwise leaves such a file at its new length with every byte zero. A missing or locked file is skipped.
+param([int]$RootPid, [string]$RootCreated, [int]$EverySec = 15, [int]$AllowBreakaway = 0, [int]$ProcessCapMB = 0, [int]$WarnMB = 0, [string]$FlushPaths = '')
 $ErrorActionPreference = 'Stop'
+
+$flushList = @($FlushPaths -split '\|' | Where-Object { $_ -ne '' -and [System.IO.Path]::IsPathRooted($_) -and $_ -match '\.log$' })
+function Save-LogFiles {
+  foreach ($p in $flushList) {
+    try {
+      $fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]'ReadWrite, Delete')
+      try { $fs.Flush($true) } finally { $fs.Dispose() }
+    } catch { }
+  }
+}
 
 function Stop-Keeper([string]$why) {
   [Console]::Out.WriteLine((@{ v = 1; error = $why } | ConvertTo-Json -Compress))
@@ -224,6 +238,10 @@ while ($true) {
   # A closed pipe (the session is gone) throws here and ends the keeper.
   [Console]::Out.WriteLine(($line | ConvertTo-Json -Compress -Depth 4))
   [Console]::Out.Flush()
-  Start-Sleep -Seconds $EverySec
+  # Readings every <EverySec> s; the log flush every second in between (P2).
+  for ($s = 0; $s -lt $EverySec; $s++) {
+    Start-Sleep -Seconds 1
+    if ($flushList.Count -gt 0) { Save-LogFiles }
+  }
 }
 [void][ChaosGuardianJob]::CloseHandle($job)

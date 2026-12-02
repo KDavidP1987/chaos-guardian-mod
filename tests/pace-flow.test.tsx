@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { slugOf } from '../hooks/crashlog'
+import { parseHeader, slugOf } from '../hooks/crashlog'
 import type { Claim, HeavyFile, Slot } from '../types'
 
 // Pacing through the engine kit: the real tool.call hook, the heavy files on a fake disk, the mocked clock.
@@ -106,7 +106,17 @@ const whoamiWithRoot = () => JSON.stringify({
 const MEM = { now: '' }
 const memAt = (pct: number) => JSON.stringify({ v: 1, cBytes: String(pct * 1_000_000), cLimit: '100000000' })
 /** The crash log files of this session on the fake disk. */
-const logsOf = (files: Map<string, string>) => [...files].filter(([k]) => k.startsWith(`${BASE}/logs/`) && k.endsWith('.log') && !k.endsWith('.out.log'))
+/** 0.7.2 (P1): one entry per log, the copy (`.log` / `.b.log`) with the highest write number, as a reader picks it. */
+const logsOf = (files: Map<string, string>) => {
+  const all = [...files].filter(([k]) => k.startsWith(`${BASE}/logs/`) && k.endsWith('.log') && !k.endsWith('.out.log'))
+  const best = new Map<string, [string, string]>()
+  for (const [k, text] of all) {
+    const unit = k.replace(/\.b\.log$/, '.log')
+    const had = best.get(unit)
+    if (had === undefined || (parseHeader(text.split('\n', 1)[0] ?? '')?.seq ?? 0) > (parseHeader(had[1].split('\n', 1)[0] ?? '')?.seq ?? 0)) best.set(unit, [k, text])
+  }
+  return [...best.values()]
+}
 
 /** The engine's own Bash: answers every call that reaches it, and counts them. */
 function bash(on: any, ran: string[], taskId: string | null = null) {
@@ -865,8 +875,8 @@ test('crash log: RUN is on disk before the command runs; END, EDIT, TURN-END, CL
   await $.turn.complete({ turnId: 't1', answer: '', durationMs: 5, isAborted: false } as any)
   await step(clock, 3_000)
   const [path, text] = logsOf(files)[0]!
-  expect(path).toMatch(/\/logs\/my-project-[0-9a-f]{8}\/me-session\.[a-z0-9]+\.log$/)
-  expect(text.split('\n')[0]).toMatch(/^chaos-guardian crash log v1 · session me-session · inc /)
+  expect(path).toMatch(/\/logs\/my-project-[0-9a-f]{8}\/me-session\.[a-z0-9]+(\.b)?\.log$/)
+  expect(text.split('\n')[0]).toMatch(/^chaos-guardian crash log v1 · session me-session · inc [a-z0-9]+ · seq [1-9]\d* · /)
   expect(text).toMatch(/END 1 exit 2 \d+s/)
   expect(text).toContain('EDIT Write /work/my-project/a.ts ok')
   expect(text).toContain('TURN-END')
@@ -942,6 +952,256 @@ test('/guardian mouse prints the reset steps with the real script path', ONE_SLO
   const out = String(((await $.command.run({ command: 'guardian', args: 'mouse' } as any)) as { text?: string }).text)
   expect(out).toContain('mouse-off.ps1')
   expect(out).toContain('Move the mouse off')
+})
+
+// ── 0.7.2: files a power cut zeroed (P1–P4) ──────────────────────────────────────────────────────────────────────
+
+const NULS = (n: number) => '\0'.repeat(n)
+const head072 = (id: string, seq: number | null) =>
+  `chaos-guardian crash log v1 · session ${id} · inc aaa1${seq === null ? '' : ` · seq ${seq}`} · incarnated ${new Date(T0 - 30 * MIN).toISOString()} · pid ? - · cwd /work/my-project`
+
+test('0.7.2 P1: the log is written to its two copies in turn, each with a higher write number', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const clock = mock.clock(on, { now: T0 })
+  engine(on, files, [])
+  bash(on, [])
+  await start($, clock)
+  await settle(clock, call($, { tool: 'Bash', command: 'git status' }))
+  await step(clock, 3_000)
+  const copies = [...files].filter(([k]) => /\/me-session\.[a-z0-9]+(\.b)?\.log$/.test(k))
+  expect(copies.length).toBe(2)
+  const seqs = copies.map(([, t]) => parseHeader(t.split('\n', 1)[0]!)!.seq).sort((a, b) => a - b)
+  // Consecutive writes: one copy holds the last write, the other the one before it.
+  expect(seqs[1]! - seqs[0]!).toBe(1)
+  expect(logsOf(files)[0]![1]).toContain('END 1 exit ok')
+})
+
+test('0.7.2 P1: a crash whose newer copy was zeroed is recovered from the other copy', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const clock = mock.clock(on, { now: T0 + 20 * MIN })
+  const session = mock.session(on)
+  engine(on, files, [])
+  bash(on, [])
+  const dir = `${BASE}/logs/${slugOf('/work/my-project')}`
+  files.set(`${dir}/cut-one.aaa1.log`, `${head072('cut-one', 7)}\n10:00:00.000 RUN 3 Bash npx vitest run\n`)
+  files.set(`${dir}/cut-one.aaa1.b.log`, NULS(400))
+  await start($, clock)
+  await step(clock, 5_000)
+  const rows = JSON.stringify(session.appended())
+  expect(rows).toContain('ended without a clean exit')
+  expect(rows).toContain('RUN 3 Bash npx vitest run')
+  expect(rows).toContain('cut-one.aaa1.log')
+  expect(rows).not.toContain('was lost')
+})
+
+test('0.7.2 P1: of two good copies the higher write number wins, not the file name', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const clock = mock.clock(on, { now: T0 + 20 * MIN })
+  const session = mock.session(on)
+  engine(on, files, [])
+  bash(on, [])
+  const dir = `${BASE}/logs/${slugOf('/work/my-project')}`
+  files.set(`${dir}/two-good.aaa1.log`, `${head072('two-good', 5)}\n10:00:00.000 RUN 1 Bash ls\n`)
+  files.set(`${dir}/two-good.aaa1.b.log`, `${head072('two-good', 6)}\n10:00:00.000 RUN 1 Bash ls\n10:00:01.000 RUN 2 Bash npm run build\n`)
+  await start($, clock)
+  await step(clock, 5_000)
+  const rows = JSON.stringify(session.appended())
+  expect(rows).toContain('RUN 2 Bash npm run build')
+  expect(rows).toContain('two-good.aaa1.b.log')
+})
+
+test('0.7.2 P4: a crash whose every copy was zeroed is named once as lost, never silently passed over', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const clock = mock.clock(on, { now: T0 + 20 * MIN })
+  const session = mock.session(on)
+  engine(on, files, [])
+  bash(on, [])
+  const dir = `${BASE}/logs/${slugOf('/work/my-project')}`
+  // As the 12-02 power cut left them: an old single-copy log, every byte NUL.
+  files.set(`${dir}/zeroed-one.aaa1.log`, NULS(125_931))
+  await start($, clock)
+  await step(clock, 5_000)
+  const rows = JSON.stringify(session.appended())
+  expect(rows).toContain('crash log was lost')
+  expect(rows).toContain('zeroed-o')
+  expect(rows).not.toContain('ended without a clean exit')
+  expect(JSON.parse(files.get(`${dir}/zeroed-one.aaa1.recovered`)!).lost).toBe(true)
+})
+
+test('0.7.2 P4: a lost log already named (its marker is there) is not named again', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const clock = mock.clock(on, { now: T0 + 20 * MIN })
+  const session = mock.session(on)
+  engine(on, files, [])
+  bash(on, [])
+  const dir = `${BASE}/logs/${slugOf('/work/my-project')}`
+  files.set(`${dir}/zeroed-one.aaa1.log`, NULS(500))
+  files.set(`${dir}/zeroed-one.aaa1.recovered`, '{"v":1,"lost":true}')
+  await start($, clock)
+  await step(clock, 5_000)
+  expect(JSON.stringify(session.appended())).not.toContain('was lost')
+})
+
+test('0.7.2 P4: a zeroed log is not called lost without evidence the computer stopped since (fresh, no boot time)', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  // Written 5 minutes ago (every fake file has mtime T0), no boot time known: under the 10-minute grace.
+  const clock = mock.clock(on, { now: T0 + 5 * MIN })
+  const session = mock.session(on)
+  engine(on, files, [])
+  bash(on, [])
+  const dir = `${BASE}/logs/${slugOf('/work/my-project')}`
+  files.set(`${dir}/zeroed-one.aaa1.log`, NULS(500))
+  await start($, clock)
+  await step(clock, 5_000)
+  expect(JSON.stringify(session.appended())).not.toContain('was lost')
+  expect(files.has(`${dir}/zeroed-one.aaa1.recovered`)).toBe(false)
+})
+
+test('0.7.2 P4: a fresh zeroed log written before the last boot is called lost at once', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const clock = mock.clock(on, { now: T0 + 5 * MIN })
+  const session = mock.session(on)
+  engine(on, files, [])
+  bash(on, [])
+  const dir = `${BASE}/logs/${slugOf('/work/my-project')}`
+  files.set(`${dir}/zeroed-one.aaa1.log`, NULS(500))
+  files.set(`${dir}/zeroed-one.aaa1.b.log`, NULS(400))
+  WHOAMI.out = whoamiBoot(T0 + 2 * MIN)
+  try {
+    await start($, clock)
+    await step(clock, 5_000)
+    expect(JSON.stringify(session.appended())).toContain('crash log was lost')
+  } finally {
+    WHOAMI.out = ''
+  }
+})
+
+test('0.7.2 P1 pruning: both copies of an old log go together; the newest ten keep both', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const runs: string[] = []
+  const clock = mock.clock(on, { now: T0 + 20 * MIN })
+  engine(on, files, runs)
+  const dir = `${BASE}/logs/${slugOf('/work/my-project')}`
+  for (let i = 0; i < 14; i++) {
+    const head = `chaos-guardian crash log v1 · session s${i} · inc aaa1 · seq 2 · incarnated ${new Date(T0 - (i + 1) * MIN).toISOString()} · pid ? - · cwd /work/my-project`
+    files.set(`${dir}/s${i}.aaa1.log`, `${head.replace('seq 2', 'seq 1')}\n10:00:00.000 RUN 1 Bash ls\n`)
+    files.set(`${dir}/s${i}.aaa1.b.log`, `${head}\n10:00:00.000 CLEAN-END prompt_input_exit\n`)
+  }
+  await start($, clock)
+  await step(clock, 5_000)
+  for (const n of ['s13.aaa1.log', 's13.aaa1.b.log', 's10.aaa1.log', 's10.aaa1.b.log']) expect(runs).toContain(n)
+  expect(runs.some(r => /^s[0-9]\.aaa1\.(b\.)?log$/.test(r))).toBe(false)
+})
+
+/** A capped heavy run (an uncapped one meets the worker-cap rule first once the computer's size is known). */
+const VITEST6 = 'npx vitest run --maxWorkers=6'
+/** A whoami reading with the session root and a boot time (0.7.2, P3). */
+const whoamiBoot = (boot: number) => JSON.stringify({ ...JSON.parse(whoamiWithRoot()), boot })
+
+test('0.7.2 P3: a heavy file zeroed by a power cut before the last boot holds nothing; it is said once', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const ran: string[] = []
+  // Every fake file has mtime T0; the computer started 10 minutes later.
+  const clock = mock.clock(on, { now: T0 + 20 * MIN })
+  engine(on, files, [])
+  bash(on, ran)
+  files.set(`${BASE}/sessions/slot-01.json`, NULS(1634))
+  files.set(`${BASE}/heavy/slot-01.json`, NULS(261))
+  WHOAMI.out = whoamiBoot(T0 + 10 * MIN)
+  try {
+    await start($, clock)
+    const r = await settle(clock, call($, { tool: 'Bash', command: VITEST6 }))
+    expect((r as { deny?: string }).deny).toBe(undefined)
+    expect(ran).toEqual([VITEST6])
+    // Said once (a band note and a log line), however often the slot is read.
+    await settle(clock, call($, { tool: 'Bash', command: VITEST6 }))
+    await step(clock, 3_000)
+    expect(logsOf(files)[0]![1].split('LOST heavy slot 1').length - 1).toBe(1)
+  } finally {
+    WHOAMI.out = ''
+  }
+})
+
+test('0.7.2 P3: once the boot time is known, a slot whose heavy file predates it can be taken again', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const clock = mock.clock(on, { now: T0 + 20 * MIN })
+  engine(on, files, [])
+  bash(on, [])
+  // Slot 0: both files zeroed by the cut. At start the boot time is not read yet, so slot 0 is passed over.
+  files.set(`${BASE}/sessions/slot-00.json`, NULS(1634))
+  files.set(`${BASE}/heavy/slot-00.json`, NULS(261))
+  WHOAMI.out = whoamiBoot(T0 + 10 * MIN)
+  try {
+    await start($, clock)
+    const before = JSON.parse(files.get(`${BASE}/sessions/slot-01.json`)!) as Slot
+    expect(before.sessionId).toBe('me-session')
+    // Another session takes slot 1: this one claims again, now with the boot time, and slot 0 is free.
+    files.set(`${BASE}/sessions/slot-01.json`, JSON.stringify(otherSlot(T0 + 20 * MIN)))
+    await step(clock, 6 * MIN)
+    expect((JSON.parse(files.get(`${BASE}/sessions/slot-00.json`)!) as Slot).sessionId).toBe('me-session')
+  } finally {
+    WHOAMI.out = ''
+  }
+})
+
+test('0.7.2 P3: the same zeroed heavy file written since the last boot still blocks (L2 kept)', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 + 20 * MIN })
+  engine(on, files, [])
+  bash(on, ran)
+  files.set(`${BASE}/sessions/slot-01.json`, NULS(1634))
+  files.set(`${BASE}/heavy/slot-01.json`, NULS(261))
+  WHOAMI.out = whoamiBoot(T0 - 10 * MIN)
+  try {
+    await start($, clock)
+    const r = await settle(clock, call($, { tool: 'Bash', command: VITEST6 }))
+    expect(String((r as { deny?: string }).deny)).toContain('cannot be read')
+    expect(ran).toEqual([])
+  } finally {
+    WHOAMI.out = ''
+  }
+})
+
+test('0.7.2 P3: with no boot time known, a zeroed heavy file blocks as before', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const ran: string[] = []
+  const clock = mock.clock(on, { now: T0 + 20 * MIN })
+  engine(on, files, [])
+  bash(on, ran)
+  files.set(`${BASE}/sessions/slot-01.json`, NULS(1634))
+  files.set(`${BASE}/heavy/slot-01.json`, NULS(261))
+  WHOAMI.out = whoamiWithRoot()
+  try {
+    await start($, clock)
+    const r = await settle(clock, call($, { tool: 'Bash', command: VITEST6 }))
+    expect(String((r as { deny?: string }).deny)).toContain('cannot be read')
+    expect(ran).toEqual([])
+  } finally {
+    WHOAMI.out = ''
+  }
+})
+
+test('0.7.2 P2: the keeper is given the four crash log paths to flush', ONE_SLOT, async ($, on) => {
+  const files = new Map<string, string>()
+  const clock = mock.clock(on, { now: T0 })
+  let keeperArgv: string[] = []
+  ;(on as any)('process.spawn', async function* (_: unknown, e: { argv: readonly string[] }) {
+    if (e.argv.join(' ').includes('keeper-windows.ps1')) keeperArgv = [...e.argv]
+    await new Promise<void>(() => undefined)
+  })
+  engine(on, files, [])
+  bash(on, [])
+  WHOAMI.out = whoamiWithRoot()
+  try {
+    await start($, clock)
+    await step(clock, 1_000)
+    const paths = String(keeperArgv[keeperArgv.length - 1]).split('|')
+    expect(paths.length).toBe(4)
+    expect(paths.every(p => /\\logs\\my-project-[0-9a-f]{8}\\me-session\.[a-z0-9]+(\.b)?(\.out)?\.log$/.test(p))).toBe(true)
+  } finally {
+    WHOAMI.out = ''
+  }
 })
 
 // ── 0.4: keep work moving ──────────────────────────────────────────────────────────────────────────────────────
